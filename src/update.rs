@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::*;
 
-pub const REPO: &str = "kieusonlam/taskbar-monitor";
+pub const REPO: &str = "Darkgrouptw/taskbar-monitor";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const ASSET: &str = "taskbar-monitor.exe";
 
