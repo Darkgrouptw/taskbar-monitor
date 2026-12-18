@@ -7,4 +7,4 @@ Taskbar Monitor does not collect, store or send any personal data.
 - The Microsoft Store version makes no network connections. The version downloaded from GitHub contacts the GitHub API (api.github.com) once a day to check for a newer release; GitHub may log that request as described in [GitHub's privacy statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement).
 - There are no analytics, ads or crash reporting.
 
-Questions: open an issue at https://github.com/kieusonlam/taskbar-monitor/issues.
+Questions: open an issue at https://github.com/Darkgrouptw/taskbar-monitor/issues.

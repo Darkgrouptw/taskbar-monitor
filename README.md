@@ -30,7 +30,7 @@ winget install 9MVC9WD60H1S --source msstore
 
 Or manually:
 
-1. Download `taskbar-monitor.exe` from [Releases](https://github.com/kieusonlam/taskbar-monitor/releases/latest).
+1. Download `taskbar-monitor.exe` from [Releases](https://github.com/Darkgrouptw/taskbar-monitor/releases/latest).
 2. Put it in a permanent folder, e.g. `%LOCALAPPDATA%\Programs\TaskbarMonitor\`, and run it.
 3. Right-click the bar and choose **Start with Windows**.
 
