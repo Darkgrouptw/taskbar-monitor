@@ -13,11 +13,12 @@ Shows CPU, GPU, VRAM and RAM usage right on the Windows taskbar. Click it for de
 - **Detail panel**: per-thread CPU load, clock speed, RAM and commit charge, 3D / Copy / Video load per GPU, VRAM, and 60-second history graphs.
 - Choose which metrics appear on the bar (CPU, GPU, VRAM, RAM) from the right-click menu. CPU, GPU and RAM are shown by default.
 - Place the bar next to the notification area (default) or at the left edge of the taskbar, which is empty when the taskbar icons are centered.
+- With several displays, choose which display's taskbar the bar sits on (needs **Show my taskbar on all displays** turned on).
 - Values ≥ 60% turn yellow, ≥ 85% turn red.
 - Hides automatically while a game or video is fullscreen.
 - Stays up to date: through the Microsoft Store, or from GitHub Releases for the manual download.
 
-The interface is available in English and Vietnamese. It follows the Windows display language by default and can be changed from the right-click menu.
+The interface is available in English, Vietnamese and Traditional Chinese. It follows the Windows display language by default and can be changed from the right-click menu.
 
 ## Install
 
@@ -41,7 +42,7 @@ The exe is not code-signed yet, so SmartScreen may warn on first run: click **Mo
 |---|---|
 | Left-click the bar | Open / close the detail panel |
 | Esc or click elsewhere | Close the detail panel |
-| Right-click the bar | Menu: check for updates, metrics shown on the taskbar, position, start with Windows, language, exit |
+| Right-click the bar | Menu: check for updates, metrics shown on the taskbar, position, display, start with Windows, language, exit |
 
 ![Right-click menu](docs/menu.png)
 
@@ -77,7 +78,7 @@ The binary is written to `target\release\taskbar-monitor.exe`.
 
 ## Limitations
 
-- Windows 11 no longer allows embedding into the taskbar, so the bar is a separate window placed over the taskbar. It only appears on the primary monitor's taskbar.
+- Windows 11 no longer allows embedding into the taskbar, so the bar is a separate window placed over the taskbar. It appears on one taskbar at a time (the primary display's by default).
 - The left position is only available with centered taskbar icons (with left-aligned icons the Start button is there). If the Widgets button is shown, the bar leaves room for it at a fixed width.
 - No temperatures yet: reading CPU temperature requires a kernel driver.
 

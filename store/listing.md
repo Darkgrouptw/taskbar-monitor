@@ -40,7 +40,7 @@ Click the bar for a detail panel:
 • GPU: 3D, copy and video load for every graphics card (NVIDIA, AMD and Intel, including laptops with two GPUs), VRAM and shared memory
 • System: processes, threads, handles and up time
 
-Right-click the bar to choose which metrics to show (CPU, GPU, VRAM, RAM), put the bar on the left or right of the taskbar, start with Windows, or switch between English and Vietnamese.
+Right-click the bar to choose which metrics to show (CPU, GPU, VRAM, RAM), put the bar on the left or right of the taskbar, pick which display's taskbar it sits on, start with Windows, or switch between English, Vietnamese and Traditional Chinese.
 
 Light and out of the way:
 • A small native app (under 1 MB) that uses well under 1% of one CPU core
@@ -64,7 +64,7 @@ Detail panel with per-thread CPU load and 60-second graphs
 Works with NVIDIA, AMD and Intel graphics, including multi-GPU laptops
 Choose which metrics to show and where the bar sits
 Hides automatically for fullscreen games and videos
-English and Vietnamese interface
+English, Vietnamese and Traditional Chinese interface
 ```
 
 **Search terms** (up to 7):

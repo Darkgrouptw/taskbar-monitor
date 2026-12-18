@@ -10,7 +10,7 @@
 //! lifted with it, so the bar is created owned by the taskbar; the shell then drops the ownership
 //! but leaves the bar in band 6 for good.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -39,6 +39,7 @@ const ID_UPDATE: usize = 103;
 const ID_LANG_AUTO: usize = 110;
 const ID_LANG_EN: usize = 111;
 const ID_LANG_VI: usize = 112;
+const ID_LANG_ZH: usize = 113;
 const MA_NOACTIVATE: isize = 3;
 /// wParam: 0 = up to date, 1 = update available, 2 = error. lParam: 1 if the user asked for the check.
 const WM_APP_CHECKED: u32 = WM_APP + 1;
@@ -70,6 +71,7 @@ const LABELS: [&str; 4] = ["CPU", "GPU", "VRAM", "RAM"];
 const ID_SHOW: usize = 120; // + index into LABELS
 const ID_POS_RIGHT: usize = 130;
 const ID_POS_LEFT: usize = 131;
+const ID_DISPLAY: usize = 140; // + index into taskbars()
 
 /// Which metrics are on the bar, one bit per entry of LABELS. Stored in
 /// HKCU\Software\TaskbarMonitor\Metrics; defaults to CPU, GPU and RAM.
@@ -78,12 +80,16 @@ const SETTINGS_KEY: PCWSTR = w!("Software\\TaskbarMonitor");
 const SHOWN_VALUE: PCWSTR = w!("Metrics");
 /// Where the bar sits on the taskbar: 0 = right, next to the notification area; 1 = left edge.
 const POSITION_VALUE: PCWSTR = w!("Position");
+/// Which display's taskbar the bar sits on: the monitor's device name (e.g. \\.\DISPLAY2).
+/// Absent = the primary display.
+const DISPLAY_VALUE: PCWSTR = w!("Monitor");
 const EXPLORER_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
 
 thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static SHOWN: Cell<u32> = Cell::new(load_shown());
     static LEFT: Cell<bool> = Cell::new(read_dword(SETTINGS_KEY, POSITION_VALUE) == Some(1));
+    static DISPLAY: RefCell<String> = RefCell::new(read_string(DISPLAY_VALUE));
 }
 
 fn read_dword(key: PCWSTR, name: PCWSTR) -> Option<u32> {
@@ -101,6 +107,39 @@ fn read_dword(key: PCWSTR, name: PCWSTR) -> Option<u32> {
         )
     };
     (r == ERROR_SUCCESS).then_some(v)
+}
+
+pub(crate) fn read_string(name: PCWSTR) -> String {
+    let mut buf = [0u16; 64];
+    let mut size = (buf.len() * 2) as u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            SETTINGS_KEY,
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as _),
+            Some(&mut size),
+        )
+    };
+    if r != ERROR_SUCCESS {
+        return String::new();
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+/// Empty deletes the value.
+pub(crate) fn write_string(name: PCWSTR, s: &str) {
+    unsafe {
+        if s.is_empty() {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, name);
+        } else {
+            let v: Vec<u16> = s.encode_utf16().chain([0]).collect();
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, name, REG_SZ.0, Some(v.as_ptr() as _), (v.len() * 2) as u32);
+        }
+    }
 }
 
 fn write_setting(name: PCWSTR, v: u32) {
@@ -134,6 +173,51 @@ fn shown(i: usize) -> bool {
     SHOWN.get() & (1 << i) != 0
 }
 
+struct Taskbar {
+    hwnd: HWND,
+    /// Monitor device name, e.g. \\.\DISPLAY2
+    device: String,
+    monitor: RECT,
+    primary: bool,
+}
+
+/// Every taskbar: the primary one first, then one per other display (those only exist while
+/// "Show my taskbar on all displays" is on).
+unsafe fn taskbars() -> Vec<Taskbar> {
+    let mut out = Vec::new();
+    let mut add = |hwnd: HWND, primary: bool| {
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(mon, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
+            let len = mi.szDevice.iter().position(|&c| c == 0).unwrap_or(mi.szDevice.len());
+            let device = String::from_utf16_lossy(&mi.szDevice[..len]);
+            out.push(Taskbar { hwnd, device, monitor: mi.monitorInfo.rcMonitor, primary });
+        }
+    };
+    if let Ok(h) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+        add(h, true);
+    }
+    let mut after = None;
+    while let Ok(h) = FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), PCWSTR::null()) {
+        add(h, false);
+        after = Some(h);
+    }
+    out
+}
+
+/// The taskbar the bar sits on: the one on the chosen display, or the primary one when that
+/// display or its taskbar is gone.
+unsafe fn tray() -> Option<HWND> {
+    let want = DISPLAY.with_borrow(|d| d.clone());
+    if !want.is_empty() {
+        if let Some(t) = taskbars().into_iter().find(|t| t.device == want) {
+            return Some(t.hwnd);
+        }
+    }
+    FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok()
+}
+
 pub unsafe fn create(hinst: HINSTANCE) -> Result<HWND> {
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -144,7 +228,7 @@ pub unsafe fn create(hinst: HINSTANCE) -> Result<HWND> {
         ..Default::default()
     };
     RegisterClassExW(&wc);
-    let owner = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok();
+    let owner = tray();
     let hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
         CLASS,
@@ -255,6 +339,7 @@ unsafe fn on_checked(hwnd: HWND, code: usize, manual: bool) {
             let text = tr!(
                 format!("Version {tag} is available (current v{v}).\n\nUpdate now?"),
                 format!("Có bản mới {tag} (đang dùng v{v}).\n\nCập nhật ngay?"),
+                format!("有新版本 {tag}（目前為 v{v}）。\n\n要立即更新嗎？"),
             );
             if message(&text, MB_YESNO | MB_ICONQUESTION) == IDYES {
                 apply_async(hwnd, tag);
@@ -264,6 +349,7 @@ unsafe fn on_checked(hwnd: HWND, code: usize, manual: bool) {
             let text = tr!(
                 format!("You're on the latest version (v{v})."),
                 format!("Bạn đang dùng bản mới nhất (v{v})."),
+                format!("已是最新版本（v{v}）。"),
             );
             message(&text, MB_OK | MB_ICONINFORMATION);
         }
@@ -272,6 +358,7 @@ unsafe fn on_checked(hwnd: HWND, code: usize, manual: bool) {
             let text = tr!(
                 format!("Couldn't check for updates.\n\n{e}"),
                 format!("Không kiểm tra được cập nhật.\n\n{e}"),
+                format!("無法檢查更新。\n\n{e}"),
             );
             message(&text, MB_OK | MB_ICONWARNING);
         }
@@ -282,7 +369,7 @@ unsafe fn on_applied(hwnd: HWND, ok: bool) {
     UPDATING.store(false, Ordering::SeqCst);
     if !ok {
         let e = LAST_ERROR.lock().map(|e| e.clone()).unwrap_or_default();
-        let text = tr!(format!("Update failed.\n\n{e}"), format!("Cập nhật thất bại.\n\n{e}"));
+        let text = tr!(format!("Update failed.\n\n{e}"), format!("Cập nhật thất bại.\n\n{e}"), format!("更新失敗。\n\n{e}"));
         message(&text, MB_OK | MB_ICONWARNING);
         return;
     }
@@ -372,7 +459,7 @@ pub fn update_position(hwnd: HWND) {
 /// has just come over the bar.
 pub fn on_reorder(hwnd: HWND) {
     unsafe {
-        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+        if let Some(tray) = tray() {
             if IsWindowVisible(hwnd).as_bool() && is_above(tray, hwnd) {
                 update_position(hwnd);
             }
@@ -382,11 +469,12 @@ pub fn on_reorder(hwnd: HWND) {
 
 /// The bar is only lifted with the taskbar while the taskbar owns it. If the shell dropped the
 /// ownership without lifting it (the bar was created while the taskbar was already up in band 6),
-/// recreate it, owned again, once the taskbar is back down.
+/// or another taskbar owns it (the chosen display's taskbar appeared after the bar was created,
+/// e.g. at sign-in), recreate it, owned by the right taskbar, once the taskbar is back down.
 pub fn ensure_lifted(hwnd: HWND) {
     unsafe {
-        let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) else { return };
-        if band(hwnd) == Some(1) && band(tray) == Some(1) && GetWindow(hwnd, GW_OWNER).is_err() {
+        let Some(tray) = tray() else { return };
+        if band(hwnd) == Some(1) && band(tray) == Some(1) && GetWindow(hwnd, GW_OWNER).ok() != Some(tray) {
             // WM_DESTROY asks the UI thread to create a new one
             let _ = DestroyWindow(hwnd);
         }
@@ -418,7 +506,7 @@ unsafe fn is_above(a: HWND, b: HWND) -> bool {
 }
 
 unsafe fn target_rect() -> Option<(HWND, (i32, i32, i32, i32))> {
-    let tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok()?;
+    let tray = tray()?;
     if !IsWindowVisible(tray).as_bool() || fullscreen_app_active(tray) {
         return None;
     }
@@ -444,6 +532,7 @@ unsafe fn target_rect() -> Option<(HWND, (i32, i32, i32, i32))> {
         let x = tr.left + px(if widgets { 220.0 } else { 8.0 }, scale);
         return Some((tray, (x, y, l.width, h)));
     }
+    // Taskbars on other displays have no TrayNotifyWnd (their clock is XAML): use the fallback
     let right = match FindWindowExW(Some(tray), None, w!("TrayNotifyWnd"), PCWSTR::null()) {
         Ok(n) => {
             let mut r = RECT::default();
@@ -530,8 +619,9 @@ unsafe fn context_menu(hwnd: HWND) {
         Some(tag) => tr!(
             format!("Update to {tag} (current v{v})"),
             format!("Cập nhật lên {tag} (đang dùng v{v})"),
+            format!("更新至 {tag}（目前為 v{v}）"),
         ),
-        None => tr!(format!("Check for updates (v{v})"), format!("Kiểm tra cập nhật (v{v})")),
+        None => tr!(format!("Check for updates (v{v})"), format!("Kiểm tra cập nhật (v{v})"), format!("檢查更新（v{v}）")),
     };
     let item = |m: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
         let _ = AppendMenuW(m, flags, id, &HSTRING::from(text));
@@ -551,26 +641,42 @@ unsafe fn context_menu(hwnd: HWND) {
             let grayed = if last && shown(i) { MF_GRAYED } else { MF_ENABLED };
             item(sub, MF_STRING | check(shown(i)) | grayed, ID_SHOW + i, label);
         }
-        item(menu, MF_POPUP, sub.0 as usize, tr!("Show on taskbar", "Hiển thị trên taskbar"));
+        item(menu, MF_POPUP, sub.0 as usize, tr!("Show on taskbar", "Hiển thị trên taskbar", "在工作列上顯示"));
     }
     if let Ok(sub) = CreatePopupMenu() {
         let left = on_left();
         let left_ok = if taskbar_centered() { MF_ENABLED } else { MF_GRAYED };
-        item(sub, MF_STRING | check(!left), ID_POS_RIGHT, tr!("Right, next to the notification area", "Bên phải, cạnh khay hệ thống"));
-        item(sub, MF_STRING | check(left) | left_ok, ID_POS_LEFT, tr!("Left edge of the taskbar", "Mép trái taskbar"));
-        item(menu, MF_POPUP, sub.0 as usize, tr!("Position", "Vị trí"));
+        item(sub, MF_STRING | check(!left), ID_POS_RIGHT, tr!("Right, next to the notification area", "Bên phải, cạnh khay hệ thống", "右側，通知區域旁"));
+        item(sub, MF_STRING | check(left) | left_ok, ID_POS_LEFT, tr!("Left edge of the taskbar", "Mép trái taskbar", "工作列左側"));
+        item(menu, MF_POPUP, sub.0 as usize, tr!("Position", "Vị trí", "位置"));
     }
-    item(menu, MF_STRING | check(autostart::enabled()), ID_AUTOSTART, tr!("Start with Windows", "Khởi động cùng Windows"));
+    let bars = taskbars();
+    if let Ok(sub) = CreatePopupMenu() {
+        let current = tray();
+        for (i, t) in bars.iter().enumerate() {
+            // \\.\DISPLAY2 -> 2 (may differ from the numbers in Settings > Display)
+            let n: String = t.device.chars().filter(|c| c.is_ascii_digit()).collect();
+            let (w, h) = (t.monitor.right - t.monitor.left, t.monitor.bottom - t.monitor.top);
+            let mut label = format!("{} {n}: {w}×{h}", tr!("Display", "Màn hình", "螢幕"));
+            if t.primary {
+                label += tr!(" (primary)", " (chính)", "（主螢幕）");
+            }
+            item(sub, MF_STRING | check(current == Some(t.hwnd)), ID_DISPLAY + i, &label);
+        }
+        item(menu, MF_POPUP, sub.0 as usize, tr!("Display", "Màn hình", "螢幕"));
+    }
+    item(menu, MF_STRING | check(autostart::enabled()), ID_AUTOSTART, tr!("Start with Windows", "Khởi động cùng Windows", "開機時啟動"));
     if let Ok(sub) = CreatePopupMenu() {
         // Language names stay in their own language so anyone can find theirs
         let current = i18n::choice();
-        item(sub, MF_STRING | check(current == Choice::Auto), ID_LANG_AUTO, tr!("Automatic (Windows)", "Tự động (theo Windows)"));
+        item(sub, MF_STRING | check(current == Choice::Auto), ID_LANG_AUTO, tr!("Automatic (Windows)", "Tự động (theo Windows)", "自動（依 Windows 設定）"));
         item(sub, MF_STRING | check(current == Choice::En), ID_LANG_EN, "English");
         item(sub, MF_STRING | check(current == Choice::Vi), ID_LANG_VI, "Tiếng Việt");
-        item(menu, MF_POPUP, sub.0 as usize, tr!("Language", "Ngôn ngữ"));
+        item(sub, MF_STRING | check(current == Choice::ZhTw), ID_LANG_ZH, "繁體中文");
+        item(menu, MF_POPUP, sub.0 as usize, tr!("Language", "Ngôn ngữ", "語言"));
     }
     item(menu, MF_SEPARATOR, 0, "");
-    item(menu, MF_STRING, ID_EXIT, tr!("Exit", "Thoát"));
+    item(menu, MF_STRING, ID_EXIT, tr!("Exit", "Thoát", "結束"));
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     // Open above the bar: the menu is in the ordinary band, so the taskbar may be drawn over it
@@ -598,6 +704,7 @@ unsafe fn context_menu(hwnd: HWND) {
                 let text = tr!(
                     "Windows didn't allow starting with Windows. Turn Taskbar Monitor on in Settings > Apps > Startup.",
                     "Windows không cho bật khởi động cùng Windows. Hãy bật Taskbar Monitor trong Cài đặt > Ứng dụng > Khởi động.",
+                    "Windows 不允許開機時啟動。請至「設定 > 應用程式 > 啟動」開啟 Taskbar Monitor。",
                 );
                 message(text, MB_OK | MB_ICONINFORMATION);
             }
@@ -612,12 +719,23 @@ unsafe fn context_menu(hwnd: HWND) {
             write_setting(POSITION_VALUE, LEFT.get() as u32);
             update_position(hwnd);
         }
-        id @ (ID_LANG_AUTO | ID_LANG_EN | ID_LANG_VI) => {
+        id if (ID_DISPLAY..ID_DISPLAY + bars.len()).contains(&id) => {
+            let t = &bars[id - ID_DISPLAY];
+            let device = if t.primary { String::new() } else { t.device.clone() };
+            write_string(DISPLAY_VALUE, &device);
+            DISPLAY.set(device);
+            // Recreated (WM_DESTROY posts WM_APP_RECREATE) so it is owned by, and lifted with, the new taskbar
+            let _ = DestroyWindow(hwnd);
+        }
+        id @ (ID_LANG_AUTO | ID_LANG_EN | ID_LANG_VI | ID_LANG_ZH) => {
             i18n::set_choice(match id {
                 ID_LANG_EN => Choice::En,
                 ID_LANG_VI => Choice::Vi,
+                ID_LANG_ZH => Choice::ZhTw,
                 _ => Choice::Auto,
             });
+            // The font can change with the language, and with it the bar's width
+            update_position(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         ID_EXIT => quit(hwnd),

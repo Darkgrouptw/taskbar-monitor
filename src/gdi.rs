@@ -47,7 +47,13 @@ impl Font {
             lfQuality: CLEARTYPE_QUALITY,
             ..Default::default()
         };
-        for (i, c) in "Segoe UI".encode_utf16().enumerate() {
+        // Segoe UI has no CJK glyphs, and GDI's fallback for it can land on a Japanese font
+        // (e.g. Meiryo) when Windows itself isn't in Chinese
+        let face = match crate::i18n::lang() {
+            crate::i18n::Lang::ZhTw => "Microsoft JhengHei UI",
+            _ => "Segoe UI",
+        };
+        for (i, c) in face.encode_utf16().enumerate() {
             lf.lfFaceName[i] = c;
         }
         Font(unsafe { CreateFontIndirectW(&lf) })

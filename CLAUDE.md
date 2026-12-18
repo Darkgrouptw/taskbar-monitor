@@ -32,7 +32,7 @@ that started it.
 | `src/popup.rs` | Detail panel (two columns, history graphs) |
 | `src/metrics.rs` | PDH counters (CPU, GPU engines), DXGI adapters/VRAM, memory |
 | `src/gdi.rs` | Double-buffered GDI drawing helpers, DPI scaling (`px`) |
-| `src/i18n.rs` | English/Vietnamese; `tr!("English", "Tiếng Việt")` for every UI string |
+| `src/i18n.rs` | English/Vietnamese/Traditional Chinese; `tr!("English", "Tiếng Việt", "繁體中文")` for every UI string |
 | `src/update.rs` | GitHub self-update (`.exe.new` / `.exe.old` rename dance) |
 | `src/autostart.rs` | Run key, or StartupTask when packaged |
 | `src/package.rs` | `packaged()`: is the process running from its MSIX |
@@ -40,13 +40,14 @@ that started it.
 | `.github/workflows/release.yml` | Tag `vX.Y.Z` builds and publishes the GitHub release |
 
 Settings live in `HKCU\Software\TaskbarMonitor`: `Metrics` (bitmask, bit i = `LABELS[i]`, default
-`0b1011`), `Position` (0 right, 1 left), `Language` ("en"/"vi", absent = follow Windows).
+`0b1011`), `Position` (0 right, 1 left), `Monitor` (device name like `\\.\DISPLAY2`, absent = primary),
+`Language` ("en"/"vi"/"zh-TW", absent = follow Windows).
 
 ## Rules
 
 - Single UI thread. State lives in `thread_local!`s; only the update check and download run on
   worker threads and report back with `WM_APP_*` messages. Don't add locks or cross-thread window calls.
-- Every visible string goes through `tr!` with both languages.
+- Every visible string goes through `tr!` with all three languages.
 - Anything about self-update or the Run key must be gated on `!packaged()`. Store policy forbids
   self-updating, and PRIVACY.md promises the Store build makes no network connections.
 - Keep it tiny: no new crates without a strong reason (the exe is ~350 KB). New Win32 APIs usually
@@ -70,6 +71,9 @@ Settings live in `HKCU\Software\TaskbarMonitor`: `Metrics` (bitmask, bit i = `LA
   (Explorer restart). `WM_DESTROY` removes it; the app only quits when `QUITTING` is set.
 - **Left position** only when the taskbar is centered (`TaskbarAl != 0`); offset 220 logical px if
   Widgets is shown (`TaskbarDa`), otherwise 8.
+- **Other displays.** The bar is owned by the chosen display's taskbar (`Shell_SecondaryTrayWnd`), so
+  switching displays destroys and recreates it. Secondary taskbars have no `TrayNotifyWnd`, so the right
+  position uses the 300 px fallback there. A missing display falls back to the primary taskbar.
 - **Self-update** can't overwrite a running exe: download `.exe.new`, rename current to `.exe.old`,
   rename new into place, restart with `--after-update`; `.old` is deleted on next start.
 
@@ -78,7 +82,7 @@ Settings live in `HKCU\Software\TaskbarMonitor`: `Metrics` (bitmask, bit i = `LA
 Build, exit the running copy, launch the new exe, then check what the change touches: the bar's
 numbers against Task Manager, the popup, every menu item, Start/Quick Settings open and closed by
 clicking their own buttons (bar must stay visible), a fullscreen video (bar hides at once), left
-and right positions, both languages. When capturing images, capture only the app's own windows or
+and right positions, each display, every language. When capturing images, capture only the app's own windows or
 the taskbar strip, never the whole screen.
 
 Not testable on the dev machine without Developer Mode: installing the MSIX locally. The Store
