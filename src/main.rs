@@ -3,6 +3,7 @@
 #[macro_use]
 mod i18n;
 
+mod agy;
 mod autostart;
 mod gdi;
 mod metrics;

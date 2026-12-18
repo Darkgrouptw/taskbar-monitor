@@ -12,6 +12,7 @@ Shows CPU, GPU, VRAM and RAM usage right on the Windows taskbar. Click it for de
 - **Same numbers as Task Manager**: CPU and GPU come from Performance Counters (PDH). Works with NVIDIA, AMD and Intel graphics, including multi-GPU laptops.
 - **Detail panel**: per-thread CPU load, clock speed, RAM and commit charge, 3D / Copy / Video load per GPU, VRAM, and 60-second history graphs.
 - Choose which metrics appear on the bar (CPU, GPU, VRAM, RAM) from the right-click menu. CPU, GPU and RAM are shown by default.
+- **Antigravity quota**: after a `|` divider, the remaining percentage of the Gemini and the Claude/GPT quota, each with the time until it resets, e.g. `Gemini 82% (3h12m)`. Each group shows whichever of its five-hour and weekly limits has less left. Needs the [Antigravity CLI](https://antigravity.google/docs/getting-started) 1.5.22 or later, signed in; it is polled every 5 minutes. Turn it off under **Show on taskbar**.
 - Place the bar next to the notification area (default) or at the left edge of the taskbar, which is empty when the taskbar icons are centered.
 - With several displays, choose which display's taskbar the bar sits on (needs **Show my taskbar on all displays** turned on).
 - Values ≥ 60% turn yellow, ≥ 85% turn red.

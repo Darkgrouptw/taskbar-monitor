@@ -33,6 +33,9 @@ use crate::{autostart, popup, update, with_monitor};
 const CLASS: PCWSTR = w!("TaskbarMonitor.Overlay");
 const TIMER_TICK: usize = 1;
 const TIMER_UPDATE: usize = 2;
+const TIMER_AGY: usize = 3;
+const AGY_FIRST_POLL_MS: u32 = 3_000;
+const AGY_INTERVAL_MS: u32 = 5 * 60 * 1000;
 const ID_AUTOSTART: usize = 101;
 const ID_EXIT: usize = 102;
 const ID_UPDATE: usize = 103;
@@ -68,14 +71,18 @@ const HOT: COLORREF = rgb(0xff, 0x6b, 0x6b);
 const UPDATE_DOT: COLORREF = rgb(0x4f, 0xa3, 0xff);
 
 const LABELS: [&str; 4] = ["CPU", "GPU", "VRAM", "RAM"];
-const ID_SHOW: usize = 120; // + index into LABELS
+const ID_SHOW: usize = 120; // + index into LABELS, or + AGY_BIT
+/// Bit in SHOWN, after the LABELS bits, for the Antigravity quota.
+const AGY_BIT: usize = 4;
+/// Antigravity's two quota groups: Gemini models, and Claude and GPT models.
+const AGY_LABELS: [&str; 2] = ["Gemini", "Claude"];
 const ID_POS_RIGHT: usize = 130;
 const ID_POS_LEFT: usize = 131;
 const ID_DISPLAY: usize = 140; // + index into taskbars()
 
-/// Which metrics are on the bar, one bit per entry of LABELS. Stored in
-/// HKCU\Software\TaskbarMonitor\Metrics; defaults to CPU, GPU and RAM.
-const DEFAULT_SHOWN: u32 = 0b1011;
+/// Which metrics are on the bar, one bit per entry of LABELS, then AGY_BIT. Stored in
+/// HKCU\Software\TaskbarMonitor\Metrics; defaults to CPU, GPU, RAM and the Antigravity quota.
+const DEFAULT_SHOWN: u32 = 0b11011;
 const SETTINGS_KEY: PCWSTR = w!("Software\\TaskbarMonitor");
 const SHOWN_VALUE: PCWSTR = w!("Metrics");
 /// Where the bar sits on the taskbar: 0 = right, next to the notification area; 1 = left edge.
@@ -149,7 +156,7 @@ fn write_setting(name: PCWSTR, v: u32) {
 }
 
 fn load_shown() -> u32 {
-    match read_dword(SETTINGS_KEY, SHOWN_VALUE).map(|v| v & 0b1111) {
+    match read_dword(SETTINGS_KEY, SHOWN_VALUE).map(|v| v & 0b11111) {
         Some(bits) if bits != 0 => bits,
         _ => DEFAULT_SHOWN,
     }
@@ -171,6 +178,11 @@ fn on_left() -> bool {
 
 fn shown(i: usize) -> bool {
     SHOWN.get() & (1 << i) != 0
+}
+
+/// The quota comes from the Antigravity CLI over the network, which the Store build must not do.
+fn agy_shown() -> bool {
+    shown(AGY_BIT) && !packaged()
 }
 
 struct Taskbar {
@@ -249,6 +261,7 @@ pub unsafe fn create(hinst: HINSTANCE) -> Result<HWND> {
     SetTimer(Some(hwnd), TIMER_TICK, 1000, None);
     if !packaged() {
         SetTimer(Some(hwnd), TIMER_UPDATE, UPDATE_FIRST_CHECK_MS, None);
+        SetTimer(Some(hwnd), TIMER_AGY, AGY_FIRST_POLL_MS, None);
     }
     appbar(hwnd, ABM_NEW);
     Ok(hwnd)
@@ -386,6 +399,9 @@ struct Layout {
     gap_item: i32,
     label_w: [i32; 4],
     value_w: i32,
+    slash_w: i32,
+    agy_label_w: [i32; 2],
+    countdown_w: i32,
     width: i32,
 }
 
@@ -403,11 +419,23 @@ fn layout(scale: f32) -> Layout {
     let value_w = c.measure("100%").0;
     let (pad, gap_label, gap_item) = (p(12.0), p(6.0), p(16.0));
     let n = (0..LABELS.len()).filter(|&i| shown(i)).count() as i32;
-    let width = 2 * pad
-        + (0..LABELS.len()).filter(|&i| shown(i)).map(|i| label_w[i]).sum::<i32>()
-        + n * (gap_label + value_w)
-        + (n - 1) * gap_item;
-    Layout { pad, gap_label, gap_item, label_w, value_w, width }
+    let mut width = 2 * pad;
+    if n > 0 {
+        width += (0..LABELS.len()).filter(|&i| shown(i)).map(|i| label_w[i]).sum::<i32>()
+            + n * (gap_label + value_w)
+            + (n - 1) * gap_item;
+    }
+    let slash_w = c.measure("|").0;
+    let agy_label_w = AGY_LABELS.map(|l| c.measure(l).0);
+    // Sized for the widest countdown, for the same reason
+    let countdown_w = c.measure("(00h00m)").0;
+    if agy_shown() {
+        if n > 0 {
+            width += gap_item + slash_w + gap_item;
+        }
+        width += agy_label_w.iter().sum::<i32>() + 2 * (2 * gap_label + value_w + countdown_w) + gap_item;
+    }
+    Layout { pad, gap_label, gap_item, label_w, value_w, slash_w, agy_label_w, countdown_w, width }
 }
 
 fn load_color(v: f32) -> COLORREF {
@@ -601,6 +629,29 @@ unsafe fn paint(hwnd: HWND) {
         }
         x += l.gap_item;
     }
+    if agy_shown() {
+        if x > l.pad {
+            c.text(x, y, "|", LABEL);
+            x += l.slash_w + l.gap_item;
+        }
+        let q = crate::agy::quota();
+        let now = crate::agy::now();
+        for (i, label) in AGY_LABELS.iter().enumerate() {
+            c.text(x, y, label, LABEL);
+            x += l.agy_label_w[i] + l.gap_label + l.value_w;
+            let group = q.map(|q| if i == 0 { q.gemini } else { q.other });
+            match group.and_then(|g| crate::agy::binding(&g, now)) {
+                Some((left, reset)) => {
+                    c.text_right(x, y, &format!("{left:.0}%"), load_color(100.0 - left));
+                    if let Some(s) = reset {
+                        c.text(x + l.gap_label, y, &format!("({})", crate::agy::countdown(s)), LABEL);
+                    }
+                }
+                None => c.text_right(x, y, "–", LABEL),
+            }
+            x += l.gap_label + l.countdown_w + l.gap_item;
+        }
+    }
     if latest().is_some() {
         // Update-available dot
         let d = px(6.0, scale);
@@ -635,11 +686,17 @@ unsafe fn context_menu(hwnd: HWND) {
     item(menu, MF_SEPARATOR, 0, "");
     let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
     if let Ok(sub) = CreatePopupMenu() {
-        let last = SHOWN.get().count_ones() == 1;
+        // Count only what can appear: the Store build never shows the Antigravity quota
+        let visible = if packaged() { SHOWN.get() & !(1 << AGY_BIT) } else { SHOWN.get() };
+        let last = visible.count_ones() == 1;
         for (i, label) in LABELS.iter().enumerate() {
             // The last metric left can't be turned off, or the bar would be empty
             let grayed = if last && shown(i) { MF_GRAYED } else { MF_ENABLED };
             item(sub, MF_STRING | check(shown(i)) | grayed, ID_SHOW + i, label);
+        }
+        if !packaged() {
+            let grayed = if last && shown(AGY_BIT) { MF_GRAYED } else { MF_ENABLED };
+            item(sub, MF_STRING | check(shown(AGY_BIT)) | grayed, ID_SHOW + AGY_BIT, "Antigravity");
         }
         item(menu, MF_POPUP, sub.0 as usize, tr!("Show on taskbar", "Hiển thị trên taskbar", "在工作列上顯示"));
     }
@@ -709,8 +766,11 @@ unsafe fn context_menu(hwnd: HWND) {
                 message(text, MB_OK | MB_ICONINFORMATION);
             }
         }
-        id if (ID_SHOW..ID_SHOW + LABELS.len()).contains(&id) => {
+        id if (ID_SHOW..=ID_SHOW + AGY_BIT).contains(&id) => {
             set_shown(SHOWN.get() ^ (1 << (id - ID_SHOW)));
+            if id == ID_SHOW + AGY_BIT && agy_shown() {
+                crate::agy::refresh_async();
+            }
             update_position(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
@@ -751,6 +811,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             SetTimer(Some(hwnd), TIMER_UPDATE, UPDATE_INTERVAL_MS, None);
             if latest().is_none() {
                 check_async(hwnd, false);
+            }
+        }
+        WM_TIMER if wp.0 == TIMER_AGY => {
+            // First poll after 3 seconds, then every 5 minutes
+            SetTimer(Some(hwnd), TIMER_AGY, AGY_INTERVAL_MS, None);
+            if agy_shown() {
+                crate::agy::refresh_async();
             }
         }
         WM_APP_CHECKED => on_checked(hwnd, wp.0, lp.0 != 0),

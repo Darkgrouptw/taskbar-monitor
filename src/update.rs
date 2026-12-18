@@ -23,7 +23,7 @@ pub fn is_newer(tag: &str) -> bool {
     parse(tag) > parse(VERSION)
 }
 
-fn parse(v: &str) -> (u32, u32, u32) {
+pub(crate) fn parse(v: &str) -> (u32, u32, u32) {
     let mut it = v.trim_start_matches('v').split(['.', '-']).map(|p| p.parse().unwrap_or(0));
     (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0))
 }

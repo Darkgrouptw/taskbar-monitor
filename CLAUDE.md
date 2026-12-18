@@ -18,7 +18,8 @@ python store/build.py          # MSIX -> target\store\TaskbarMonitor_<ver>.0_x64
 python store/make_screenshots.py target/store/screenshots
 ```
 
-There are no automated tests: every change is checked by running the app (see Verifying).
+There are almost no automated tests (only the quota parser in `src/agy.rs`, via `cargo test`): every
+change is checked by running the app (see Verifying).
 A running copy locks the exe, so exit it from the right-click menu (or `taskkill /im taskbar-monitor.exe`)
 before rebuilding over it. Launch it detached with `explorer.exe <path-to-exe>` so it outlives the shell
 that started it.
@@ -34,21 +35,23 @@ that started it.
 | `src/gdi.rs` | Double-buffered GDI drawing helpers, DPI scaling (`px`) |
 | `src/i18n.rs` | English/Vietnamese/Traditional Chinese; `tr!("English", "Tiếng Việt", "繁體中文")` for every UI string |
 | `src/update.rs` | GitHub self-update (`.exe.new` / `.exe.old` rename dance) |
+| `src/agy.rs` | Antigravity quota: runs `agy usage --json` on a worker thread every 5 min, parses it by hand |
 | `src/autostart.rs` | Run key, or StartupTask when packaged |
 | `src/package.rs` | `packaged()`: is the process running from its MSIX |
 | `store/` | MSIX manifest, build script, logo generator, Store listing text |
 | `.github/workflows/release.yml` | Tag `vX.Y.Z` builds and publishes the GitHub release |
 
-Settings live in `HKCU\Software\TaskbarMonitor`: `Metrics` (bitmask, bit i = `LABELS[i]`, default
-`0b1011`), `Position` (0 right, 1 left), `Monitor` (device name like `\\.\DISPLAY2`, absent = primary),
+Settings live in `HKCU\Software\TaskbarMonitor`: `Metrics` (bitmask, bit i = `LABELS[i]`, bit 4 =
+Antigravity quota, default `0b11011`), `Position` (0 right, 1 left), `Monitor` (device name like `\\.\DISPLAY2`, absent = primary),
 `Language` ("en"/"vi"/"zh-TW", absent = follow Windows).
 
 ## Rules
 
-- Single UI thread. State lives in `thread_local!`s; only the update check and download run on
-  worker threads and report back with `WM_APP_*` messages. Don't add locks or cross-thread window calls.
+- Single UI thread. State lives in `thread_local!`s; only the update check, the download and the
+  Antigravity quota poll run on worker threads, handing results over through a `Mutex` static.
+  Don't add cross-thread window calls.
 - Every visible string goes through `tr!` with all three languages.
-- Anything about self-update or the Run key must be gated on `!packaged()`. Store policy forbids
+- Anything about self-update, the Run key or the Antigravity quota must be gated on `!packaged()`. Store policy forbids
   self-updating, and PRIVACY.md promises the Store build makes no network connections.
 - Keep it tiny: no new crates without a strong reason (the exe is ~350 KB). New Win32 APIs usually
   need a feature added in `Cargo.toml`.
