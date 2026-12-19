@@ -30,19 +30,20 @@ that started it.
 |---|---|
 | `src/main.rs` | Entry, single-instance mutex, message loop, 1 s `tick()`, `--update` CLI |
 | `src/overlay.rs` | The bar: placement over the taskbar, z-order fights, right-click menu, settings |
-| `src/popup.rs` | Detail panel (two columns, history graphs) |
+| `src/popup.rs` | Detail panel (two columns, or three with Antigravity quota + history graphs) |
 | `src/metrics.rs` | PDH counters (CPU, GPU engines), DXGI adapters/VRAM, memory |
 | `src/gdi.rs` | Double-buffered GDI drawing helpers, DPI scaling (`px`) |
 | `src/i18n.rs` | English/Vietnamese/Traditional Chinese; `tr!("English", "Tiếng Việt", "繁體中文")` for every UI string |
 | `src/update.rs` | GitHub self-update (`.exe.new` / `.exe.old` rename dance) |
-| `src/agy.rs` | Antigravity quota: runs `agy usage --json` on a worker thread every 5 min, parses it by hand |
+| `src/agy.rs` | Antigravity quota: runs `agy usage --json` on a worker thread (1/3/5/15 min), stores 60-poll history |
 | `src/autostart.rs` | Run key, or StartupTask when packaged |
 | `src/package.rs` | `packaged()`: is the process running from its MSIX |
 | `store/` | MSIX manifest, build script, logo generator, Store listing text |
 | `.github/workflows/release.yml` | Tag `vX.Y.Z` builds and publishes the GitHub release |
 
 Settings live in `HKCU\Software\TaskbarMonitor`: `Metrics` (bitmask, bit i = `LABELS[i]`, bit 4 =
-Antigravity quota, default `0b11011`), `Position` (0 right, 1 left), `Monitor` (device name like `\\.\DISPLAY2`, absent = primary),
+Antigravity quota, default `0b11011`), `Rows` (1 or 2, default 2), `AgyInterval` (minutes: 1/3/5/15,
+default 5), `Position` (0 right, 1 left), `Monitor` (device name like `\\.\DISPLAY2`, absent = primary),
 `Language` ("en"/"vi"/"zh-TW", absent = follow Windows).
 
 ## Rules
@@ -77,6 +78,11 @@ Antigravity quota, default `0b11011`), `Position` (0 right, 1 left), `Monitor` (
 - **Other displays.** The bar is owned by the chosen display's taskbar (`Shell_SecondaryTrayWnd`), so
   switching displays destroys and recreates it. Secondary taskbars have no `TrayNotifyWnd`, so the right
   position uses the 300 px fallback there. A missing display falls back to the primary taskbar.
+- **Antigravity CLI isolation.** `agy usage --json` starts configured stdio MCP servers (e.g.
+  `node.exe`), whose grandchildren may spawn detached console windows without `windowsHide`.
+  `src/agy.rs` spawns `agy.exe` on a hidden Win32 desktop (`CreateDesktopW`) with `CREATE_NO_WINDOW`
+  and `SW_HIDE`, inside a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job so no window can ever flash on
+  the user's desktop and the whole child tree is terminated on exit or timeout.
 - **Self-update** can't overwrite a running exe: download `.exe.new`, rename current to `.exe.old`,
   rename new into place, restart with `--after-update`; `.old` is deleted on next start.
 

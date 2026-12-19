@@ -12,7 +12,8 @@ Shows CPU, GPU, VRAM and RAM usage right on the Windows taskbar. Click it for de
 - **Same numbers as Task Manager**: CPU and GPU come from Performance Counters (PDH). Works with NVIDIA, AMD and Intel graphics, including multi-GPU laptops.
 - **Detail panel**: per-thread CPU load, clock speed, RAM and commit charge, 3D / Copy / Video load per GPU, VRAM, and 60-second history graphs.
 - Choose which metrics appear on the bar (CPU, GPU, VRAM, RAM) from the right-click menu. CPU, GPU and RAM are shown by default.
-- **Antigravity quota**: after a `|` divider, the remaining percentage of the Gemini and the Claude/GPT quota, each with the time until it resets, e.g. `Gemini 82% (3h12m)`. Each group shows whichever of its five-hour and weekly limits has less left. Needs the [Antigravity CLI](https://antigravity.google/docs/getting-started) 1.5.22 or later, signed in; it is polled every 5 minutes. Turn it off under **Show on taskbar**.
+- **Antigravity quota**: after a `|` divider, the remaining percentage of the Gemini and the Claude/GPT quota, each with the time until it resets, e.g. `Gemini 82% (3h12m)`. Each group shows whichever of its five-hour and weekly limits has less left. Needs the [Antigravity CLI](https://antigravity.google/docs/getting-started) 1.5.22 or later, signed in. Choose 1 / 3 / 5 / 15-minute polling or refresh on demand under **Antigravity** in the right-click menu; click the bar to see both 5-hour and weekly breakdowns plus history graphs in the detail panel.
+- Switch between **1 row** and **2 rows** (2×2 system metrics beside stacked Gemini / Claude rows) under **Layout** in the right-click menu.
 - Place the bar next to the notification area (default) or at the left edge of the taskbar, which is empty when the taskbar icons are centered.
 - With several displays, choose which display's taskbar the bar sits on (needs **Show my taskbar on all displays** turned on).
 - Values ≥ 60% turn yellow, ≥ 85% turn red.
@@ -43,7 +44,7 @@ The exe is not code-signed yet, so SmartScreen may warn on first run: click **Mo
 |---|---|
 | Left-click the bar | Open / close the detail panel |
 | Esc or click elsewhere | Close the detail panel |
-| Right-click the bar | Menu: check for updates, metrics shown on the taskbar, position, display, start with Windows, language, exit |
+| Right-click the bar | Menu: check for updates, metrics shown on the taskbar, layout, Antigravity refresh, position, display, start with Windows, language, exit |
 
 ![Right-click menu](docs/menu.png)
 

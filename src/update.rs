@@ -23,9 +23,17 @@ pub fn is_newer(tag: &str) -> bool {
     parse(tag) > parse(VERSION)
 }
 
-pub(crate) fn parse(v: &str) -> (u32, u32, u32) {
-    let mut it = v.trim_start_matches('v').split(['.', '-']).map(|p| p.parse().unwrap_or(0));
-    (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0))
+pub(crate) fn parse(v: &str) -> (u32, u32, u32, u32) {
+    let mut it = v
+        .trim_start_matches('v')
+        .split(['.', '-', '+'])
+        .map(|p| p.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(0));
+    (
+        it.next().unwrap_or(0),
+        it.next().unwrap_or(0),
+        it.next().unwrap_or(0),
+        it.next().unwrap_or(0),
+    )
 }
 
 /// Download the exe for `tag` and put it in place of the running exe. The current process keeps running the old version until restarted.
@@ -150,5 +158,19 @@ fn get(host: &str, path: &str) -> Result<Vec<u8>, String> {
             out.extend_from_slice(&buf[..read as usize]);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_four_part_fork_versions() {
+        assert_eq!(parse("v0.2.4"), (0, 2, 4, 0));
+        assert_eq!(parse("0.2.4-r0001"), (0, 2, 4, 1));
+        assert_eq!(parse("v0.2.4-r0002"), (0, 2, 4, 2));
+        assert!(parse("v0.2.4-r0002") > parse("0.2.4-r0001"));
+        assert!(parse("v0.2.5") > parse("0.2.4-r9999"));
     }
 }

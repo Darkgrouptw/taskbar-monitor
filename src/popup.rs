@@ -112,8 +112,13 @@ fn scale() -> f32 {
     unsafe { GetDpiForWindow(OVERLAY.get()).max(96) as f32 / 96.0 }
 }
 
+fn has_agy() -> bool {
+    crate::overlay::agy_shown()
+}
+
 fn width(s: f32) -> i32 {
-    px(2.0 * PAD + 2.0 * COL_W + GUTTER, s)
+    let cols = if has_agy() { 3.0 } else { 2.0 };
+    px(2.0 * PAD + cols * COL_W + (cols - 1.0) * GUTTER, s)
 }
 
 /// Place the popup just above the bar, aligned with its outer edge, kept inside the work area.
@@ -202,9 +207,69 @@ fn draw(c: &Canvas, s: f32, m: &Monitor) -> i32 {
     }
     let right_h = d.y;
 
-    let h = left_h.max(right_h) + pad;
-    // Column divider
-    c.fill(pad + col_w + px(GUTTER / 2.0, s), pad, px(1.0, s).max(1), h - 2 * pad, DIV);
+    // Third column: Antigravity quota (when enabled)
+    let mut agy_h = 0;
+    if has_agy() {
+        d.x = pad + 2 * (col_w + px(GUTTER, s));
+        d.y = pad;
+        let agy = crate::agy::state();
+        let now = crate::agy::now();
+        d.header("Antigravity", "", TEXT);
+        let updated = if crate::agy::busy() {
+            tr!("Updating…", "Đang cập nhật…", "更新中…").into()
+        } else {
+            agy.updated_at.map(|t| ago(now.saturating_sub(t))).unwrap_or_else(|| "–".into())
+        };
+        d.line(tr!("Last updated", "Cập nhật lần cuối", "上次更新"), &updated);
+        let mins = crate::overlay::agy_interval_mins();
+        d.line(
+            tr!("Refresh interval", "Chu kỳ cập nhật", "更新頻率"),
+            &tr!(format!("{mins} min"), format!("{mins} phút"), format!("{mins} 分鐘")),
+        );
+        if let Some(q) = agy.quota {
+            let groups = [
+                (0, "Gemini", q.gemini, C_CPU, C_GPU),
+                (1, "Claude", q.other, C_VRAM, C_RAM),
+            ];
+            for (gi, name, group, c5h, cwk) in groups {
+                d.divider();
+                let bind = crate::agy::binding(&group, now).map(|(p, _)| pct(p)).unwrap_or_else(|| "–".into());
+                d.header(name, &bind, c5h);
+                let windows = [
+                    (0, tr!("5-hour", "5 giờ", "5 小時"), c5h),
+                    (1, tr!("Weekly", "Theo tuần", "每週"), cwk),
+                ];
+                for (wi, label, color) in windows {
+                    match crate::agy::window_status(group[wi], now) {
+                        Some((left, reset)) => {
+                            d.meter(label, left, color);
+                            let rtxt = reset.map(crate::agy::countdown).unwrap_or_else(|| "–".into());
+                            d.line(tr!("Resets in", "Đặt lại sau", "重置倒數"), &rtxt);
+                        }
+                        None => d.line(label, "–"),
+                    }
+                }
+                d.spark(&agy.hist[gi][0], c5h, Some((&agy.hist[gi][1], cwk)));
+            }
+        } else {
+            d.divider();
+            let msg = if crate::agy::busy() {
+                tr!("Waiting for Antigravity CLI…", "Đang chờ Antigravity CLI…", "等待 Antigravity CLI 回應…")
+            } else {
+                tr!("Antigravity CLI unavailable", "Không đọc được Antigravity CLI", "無法讀取 Antigravity CLI")
+            };
+            d.line(msg, "");
+        }
+        agy_h = d.y;
+    }
+
+    let h = left_h.max(right_h).max(agy_h) + pad;
+    // Column dividers
+    let div_w = px(1.0, s).max(1);
+    c.fill(pad + col_w + px(GUTTER / 2.0, s), pad, div_w, h - 2 * pad, DIV);
+    if has_agy() {
+        c.fill(pad + 2 * col_w + px(GUTTER * 1.5, s), pad, div_w, h - 2 * pad, DIV);
+    }
     h
 }
 
@@ -336,6 +401,17 @@ fn thousands(n: u64) -> String {
         out.push(ch);
     }
     out
+}
+
+fn ago(secs: u64) -> String {
+    if secs < 5 {
+        tr!("Just now", "Vừa xong", "剛才").into()
+    } else if secs < 60 {
+        tr!(format!("{secs}s ago"), format!("{secs} giây trước"), format!("{secs} 秒前"))
+    } else {
+        let m = secs / 60;
+        tr!(format!("{m}m ago"), format!("{m} phút trước"), format!("{m} 分鐘前"))
+    }
 }
 
 fn uptime(secs: u64) -> String {

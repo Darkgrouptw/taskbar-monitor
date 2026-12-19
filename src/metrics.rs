@@ -20,7 +20,7 @@ const MICROSOFT_VENDOR_ID: u32 = 0x1414;
 
 pub type Ring = VecDeque<f32>;
 
-fn push(r: &mut Ring, v: f32) {
+pub(crate) fn push(r: &mut Ring, v: f32) {
     if r.len() == HISTORY_LEN {
         r.pop_front();
     }

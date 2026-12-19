@@ -2,16 +2,29 @@
 //! shares its sign-in with the Antigravity App. Polled on a worker thread; the bar reads the last
 //! result when it paints.
 
+use std::fs::File;
 use std::io::Read;
-use std::os::windows::process::CommandExt;
+use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const TIMEOUT: Duration = Duration::from_secs(15);
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+use windows::Win32::System::JobObjects::*;
+use windows::Win32::System::Pipes::CreatePipe;
+use windows::Win32::System::StationsAndDesktops::{CreateDesktopW, DESKTOP_CONTROL_FLAGS};
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+use crate::metrics::{push, Ring};
+
+const TIMEOUT_MS: u32 = 15_000;
+const HIDDEN_DESKTOP: &str = "TaskbarMonitor.Hidden";
+const DESKTOP_ALL: u32 = 0x000F_01FF;
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct Window {
@@ -31,12 +44,53 @@ pub struct Quota {
     pub other: Group,
 }
 
-static QUOTA: Mutex<Option<Quota>> = Mutex::new(None);
+#[derive(Clone)]
+pub struct State {
+    pub quota: Option<Quota>,
+    pub updated_at: Option<u64>,
+    /// Remaining % (0..100) over the last 60 polls: [group (0=gemini, 1=other)][window (0=5h, 1=weekly)].
+    pub hist: [[Ring; 2]; 2],
+}
+
+impl State {
+    const fn new() -> Self {
+        Self {
+            quota: None,
+            updated_at: None,
+            hist: [[Ring::new(), Ring::new()], [Ring::new(), Ring::new()]],
+        }
+    }
+}
+
+static STATE: Mutex<State> = Mutex::new(State::new());
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 /// Last result; None if the CLI is missing, signed out, or failed.
 pub fn quota() -> Option<Quota> {
-    *QUOTA.lock().ok()?
+    STATE.lock().ok()?.quota
+}
+
+/// Snapshot of the latest quota, timestamp and poll history for the detail popup.
+pub fn state() -> State {
+    STATE.lock().map(|s| s.clone()).unwrap_or_else(|_| State::new())
+}
+
+pub fn busy() -> bool {
+    BUSY.load(Ordering::Relaxed)
+}
+
+fn record(state: &mut State, q: Option<Quota>, now: u64) {
+    state.quota = q;
+    if let Some(q) = q {
+        state.updated_at = Some(now);
+        for (gi, g) in [q.gemini, q.other].iter().enumerate() {
+            for (wi, &w) in g.iter().enumerate() {
+                if let Some((left, _)) = window_status(w, now) {
+                    push(&mut state.hist[gi][wi], left);
+                }
+            }
+        }
+    }
 }
 
 /// Ask the CLI on a worker thread. The bar repaints every second and picks the result up.
@@ -46,8 +100,9 @@ pub fn refresh_async() {
     }
     std::thread::spawn(|| {
         let q = fetch();
-        if let Ok(mut slot) = QUOTA.lock() {
-            *slot = q;
+        let t = now();
+        if let Ok(mut s) = STATE.lock() {
+            record(&mut s, q, t);
         }
         BUSY.store(false, Ordering::SeqCst);
     });
@@ -57,15 +112,19 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Remaining percent and seconds until reset for one window. Past reset counts as full until next poll.
+pub fn window_status(w: Option<Window>, now: u64) -> Option<(f32, Option<u64>)> {
+    let w = w?;
+    Some(match w.reset {
+        Some(r) if r <= now => (100.0, None),
+        r => (w.remaining * 100.0, r.map(|r| r - now)),
+    })
+}
+
 /// Remaining percent of the group's limit that runs out first, and seconds until it resets.
-/// A window past its reset time counts as full again until the next poll.
 pub fn binding(g: &Group, now: u64) -> Option<(f32, Option<u64>)> {
     g.iter()
-        .flatten()
-        .map(|w| match w.reset {
-            Some(r) if r <= now => (100.0, None),
-            r => (w.remaining * 100.0, r.map(|r| r - now)),
-        })
+        .filter_map(|&w| window_status(w, now))
         .min_by(|a, b| a.0.total_cmp(&b.0))
 }
 
@@ -82,13 +141,23 @@ pub fn countdown(secs: u64) -> String {
     }
 }
 
+static VERIFIED_CLI: Mutex<Option<(PathBuf, Option<SystemTime>)>> = Mutex::new(None);
+
 fn fetch() -> Option<Quota> {
     let exe = find_cli()?;
-    // Releases before 1.5.22 take an unknown subcommand as a prompt to the model
-    let v = run(&exe, &["--version"])?;
-    let v = v.split_whitespace().find(|t| t.starts_with(|c: char| c.is_ascii_digit()))?;
-    if crate::update::parse(v) < (1, 5, 22) {
-        return None;
+    // Releases before 1.5.22 take an unknown subcommand as a prompt to the model.
+    // Cache by (path, mtime) so we don't spawn an extra process on every poll.
+    let stamp = (exe.clone(), std::fs::metadata(&exe).and_then(|m| m.modified()).ok());
+    let checked = VERIFIED_CLI.lock().ok().is_some_and(|v| v.as_ref() == Some(&stamp));
+    if !checked {
+        let v = run(&exe, &["--version"])?;
+        let v = v.split_whitespace().find(|t| t.starts_with(|c: char| c.is_ascii_digit()))?;
+        if crate::update::parse(v) < (1, 5, 22, 0) {
+            return None;
+        }
+        if let Ok(mut slot) = VERIFIED_CLI.lock() {
+            *slot = Some(stamp);
+        }
     }
     parse(&run(&exe, &["usage", "--json"])?)
 }
@@ -103,39 +172,160 @@ fn find_cli() -> Option<PathBuf> {
     })
 }
 
-/// Run without a console window; stdout if it exits with 0 within the timeout.
-fn run(exe: &Path, args: &[&str]) -> Option<String> {
-    let mut cmd = Command::new(exe);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
-    if let Some(home) = std::env::var_os("USERPROFILE") {
-        cmd.current_dir(home);
-    }
-    let mut child = cmd.spawn().ok()?;
-    // Read on another thread so a full pipe can't stall the child while we wait for it
-    let mut out = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
-    let deadline = Instant::now() + TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
             }
         }
-    };
-    let s = reader.join().ok()?;
-    status.success().then_some(s)
+    }
+}
+
+/// One non-interactive Win32 desktop for the life of the process. Any window created by `agy.exe`
+/// or any child/grandchild it spawns (e.g. MCP servers spawning detached console processes) lands
+/// here instead of flashing on the user's visible desktop.
+fn hidden_desktop() -> bool {
+    static DESK: OnceLock<bool> = OnceLock::new();
+    *DESK.get_or_init(|| unsafe {
+        CreateDesktopW(
+            w!("TaskbarMonitor.Hidden"),
+            PCWSTR::null(),
+            None,
+            DESKTOP_CONTROL_FLAGS(0),
+            DESKTOP_ALL,
+            None,
+        )
+        .is_ok()
+    })
+}
+
+fn wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+/// Run on a hidden desktop, hidden console, inside a kill-on-close Job Object so neither `agy.exe`
+/// nor any MCP child process can flash a console window or linger after exit/timeout.
+fn run(exe: &Path, args: &[&str]) -> Option<String> {
+    unsafe {
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: TRUE,
+        };
+        let mut r_pipe = HANDLE::default();
+        let mut w_pipe = HANDLE::default();
+        CreatePipe(&mut r_pipe, &mut w_pipe, Some(&sa), 0).ok()?;
+        let _ = SetHandleInformation(r_pipe, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+        let w_pipe = OwnedHandle(w_pipe);
+        // Transfer read end to File so it closes automatically when the reader thread ends
+        let mut out_file = File::from_raw_handle(r_pipe.0 as _);
+
+        let nul_in = CreateFileW(
+            w!("NUL"),
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            Some(&sa),
+            OPEN_EXISTING,
+            Default::default(),
+            None,
+        )
+        .ok()
+        .map(OwnedHandle);
+        let nul_err = CreateFileW(
+            w!("NUL"),
+            FILE_GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            Some(&sa),
+            OPEN_EXISTING,
+            Default::default(),
+            None,
+        )
+        .ok()
+        .map(OwnedHandle);
+
+        let job = CreateJobObjectW(None, PCWSTR::null()).ok().map(OwnedHandle);
+        if let Some(ref j) = job {
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let _ = SetInformationJobObject(
+                j.0,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+        }
+
+        let mut desktop = hidden_desktop().then(|| wide_z(HIDDEN_DESKTOP));
+        let si = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: desktop.as_mut().map_or(PWSTR::null(), |d| PWSTR(d.as_mut_ptr())),
+            dwFlags: STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW,
+            wShowWindow: SW_HIDE.0 as u16,
+            hStdInput: nul_in.as_ref().map_or(HANDLE::default(), |h| h.0),
+            hStdOutput: w_pipe.0,
+            hStdError: nul_err.as_ref().map_or(HANDLE::default(), |h| h.0),
+            ..Default::default()
+        };
+
+        let mut cmdline = format!("\"{}\"", exe.to_string_lossy());
+        for a in args {
+            cmdline.push(' ');
+            cmdline.push_str(a);
+        }
+        let mut cmd_w = wide_z(&cmdline);
+        let app_w = wide_z(&exe.to_string_lossy());
+        let cwd_w = std::env::var_os("USERPROFILE").map(|p| wide_z(&p.to_string_lossy()));
+
+        let mut pi = PROCESS_INFORMATION::default();
+        let created = CreateProcessW(
+            PCWSTR(app_w.as_ptr()),
+            Some(PWSTR(cmd_w.as_mut_ptr())),
+            None,
+            None,
+            true,
+            CREATE_NO_WINDOW | CREATE_SUSPENDED,
+            None,
+            cwd_w.as_ref().map_or(PCWSTR::null(), |c| PCWSTR(c.as_ptr())),
+            &si,
+            &mut pi,
+        );
+        // Drop parent's copy of the write end right away so EOF fires once child tree exits
+        drop(w_pipe);
+        drop(nul_in);
+        drop(nul_err);
+        if created.is_err() {
+            return None;
+        }
+        let proc = OwnedHandle(pi.hProcess);
+        let thread = OwnedHandle(pi.hThread);
+        if let Some(ref j) = job {
+            let _ = AssignProcessToJobObject(j.0, proc.0);
+        }
+        ResumeThread(thread.0);
+
+        let reader = std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = out_file.read_to_string(&mut s);
+            s
+        });
+
+        let waited = WaitForSingleObject(proc.0, TIMEOUT_MS);
+        let mut exit_code = 1u32;
+        let ok = waited == WAIT_OBJECT_0 && GetExitCodeProcess(proc.0, &mut exit_code).is_ok() && exit_code == 0;
+        if !ok {
+            let _ = TerminateProcess(proc.0, 1);
+        }
+        // Closing the Job kills any lingering MCP child (e.g. node.exe) holding the pipe open
+        drop(job);
+        drop(thread);
+        drop(proc);
+
+        let s = reader.join().ok()?;
+        ok.then_some(s)
+    }
 }
 
 /// `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[
@@ -238,5 +428,18 @@ mod tests {
         assert_eq!(countdown(3600), "1h00m");
         assert_eq!(countdown(59), "1m");
         assert_eq!(countdown(2 * 86_400 + 5 * 3600), "2d5h");
+    }
+
+    #[test]
+    fn record_tracks_history_up_to_cap() {
+        let q = parse(SAMPLE).unwrap();
+        let mut s = State::new();
+        let t = 1_797_611_186 - 600;
+        for i in 0..70 {
+            record(&mut s, Some(q), t + i);
+        }
+        assert_eq!(s.hist[0][0].len(), crate::metrics::HISTORY_LEN);
+        assert_eq!(s.hist[1][1].len(), crate::metrics::HISTORY_LEN);
+        assert_eq!(s.updated_at, Some(t + 69));
     }
 }

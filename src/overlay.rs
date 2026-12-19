@@ -35,7 +35,7 @@ const TIMER_TICK: usize = 1;
 const TIMER_UPDATE: usize = 2;
 const TIMER_AGY: usize = 3;
 const AGY_FIRST_POLL_MS: u32 = 3_000;
-const AGY_INTERVAL_MS: u32 = 5 * 60 * 1000;
+const AGY_INTERVALS: [u32; 4] = [1, 3, 5, 15];
 const ID_AUTOSTART: usize = 101;
 const ID_EXIT: usize = 102;
 const ID_UPDATE: usize = 103;
@@ -64,6 +64,7 @@ pub const WM_APP_RECREATE: u32 = WM_APP + 3;
 const WM_APP_APPBAR: u32 = WM_APP + 4;
 
 const BG: COLORREF = rgb(0x1c, 0x1c, 0x1c);
+const DIVIDER: COLORREF = rgb(0x52, 0x52, 0x52);
 const LABEL: COLORREF = rgb(0xb4, 0xb4, 0xb4);
 const VALUE: COLORREF = rgb(0xf2, 0xf2, 0xf2);
 const WARN: COLORREF = rgb(0xff, 0xd1, 0x66);
@@ -78,6 +79,10 @@ const AGY_BIT: usize = 4;
 const AGY_LABELS: [&str; 2] = ["Gemini", "Claude"];
 const ID_POS_RIGHT: usize = 130;
 const ID_POS_LEFT: usize = 131;
+const ID_LAYOUT_1: usize = 132;
+const ID_LAYOUT_2: usize = 133;
+const ID_AGY_REFRESH: usize = 134;
+const ID_AGY_INTERVAL: usize = 135; // + index into AGY_INTERVALS
 const ID_DISPLAY: usize = 140; // + index into taskbars()
 
 /// Which metrics are on the bar, one bit per entry of LABELS, then AGY_BIT. Stored in
@@ -87,6 +92,10 @@ const SETTINGS_KEY: PCWSTR = w!("Software\\TaskbarMonitor");
 const SHOWN_VALUE: PCWSTR = w!("Metrics");
 /// Where the bar sits on the taskbar: 0 = right, next to the notification area; 1 = left edge.
 const POSITION_VALUE: PCWSTR = w!("Position");
+/// Bar layout: 1 = single row, 2 = two rows (default).
+const ROWS_VALUE: PCWSTR = w!("Rows");
+/// Antigravity quota poll interval in minutes (1, 3, 5, 15; default 5).
+const AGY_INTERVAL_VALUE: PCWSTR = w!("AgyInterval");
 /// Which display's taskbar the bar sits on: the monitor's device name (e.g. \\.\DISPLAY2).
 /// Absent = the primary display.
 const DISPLAY_VALUE: PCWSTR = w!("Monitor");
@@ -96,6 +105,8 @@ thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static SHOWN: Cell<u32> = Cell::new(load_shown());
     static LEFT: Cell<bool> = Cell::new(read_dword(SETTINGS_KEY, POSITION_VALUE) == Some(1));
+    static TWO_ROWS: Cell<bool> = Cell::new(read_dword(SETTINGS_KEY, ROWS_VALUE) != Some(1));
+    static AGY_MINS: Cell<u32> = Cell::new(load_agy_mins());
     static DISPLAY: RefCell<String> = RefCell::new(read_string(DISPLAY_VALUE));
 }
 
@@ -162,6 +173,17 @@ fn load_shown() -> u32 {
     }
 }
 
+fn load_agy_mins() -> u32 {
+    match read_dword(SETTINGS_KEY, AGY_INTERVAL_VALUE) {
+        Some(v) if AGY_INTERVALS.contains(&v) => v,
+        _ => 5,
+    }
+}
+
+pub(crate) fn agy_interval_mins() -> u32 {
+    AGY_MINS.get()
+}
+
 fn set_shown(bits: u32) {
     SHOWN.set(bits);
     write_setting(SHOWN_VALUE, bits);
@@ -181,7 +203,7 @@ fn shown(i: usize) -> bool {
 }
 
 /// The quota comes from the Antigravity CLI over the network, which the Store build must not do.
-fn agy_shown() -> bool {
+pub(crate) fn agy_shown() -> bool {
     shown(AGY_BIT) && !packaged()
 }
 
@@ -394,22 +416,25 @@ unsafe fn on_applied(hwnd: HWND, ok: bool) {
 }
 
 struct Layout {
+    two_rows: bool,
     pad: i32,
     gap_label: i32,
     gap_item: i32,
     label_w: [i32; 4],
+    col_label_w: [i32; 2],
     value_w: i32,
-    slash_w: i32,
+    div_w: i32,
     agy_label_w: [i32; 2],
     countdown_w: i32,
     width: i32,
 }
 
 fn font(scale: f32) -> Font {
-    Font::new(px(14.0, scale), 700)
+    Font::new(px(if TWO_ROWS.get() { 12.0 } else { 14.0 }, scale), 700)
 }
 
 fn layout(scale: f32) -> Layout {
+    let two_rows = TWO_ROWS.get();
     let f = font(scale);
     let c = Canvas::new(1, 1);
     c.font(&f);
@@ -417,25 +442,44 @@ fn layout(scale: f32) -> Layout {
     let label_w = LABELS.map(|l| c.measure(l).0);
     // Value slots are sized for "100%" so the bar doesn't change width as numbers change
     let value_w = c.measure("100%").0;
-    let (pad, gap_label, gap_item) = (p(12.0), p(6.0), p(16.0));
-    let n = (0..LABELS.len()).filter(|&i| shown(i)).count() as i32;
-    let mut width = 2 * pad;
-    if n > 0 {
-        width += (0..LABELS.len()).filter(|&i| shown(i)).map(|i| label_w[i]).sum::<i32>()
-            + n * (gap_label + value_w)
-            + (n - 1) * gap_item;
-    }
-    let slash_w = c.measure("|").0;
+    let (pad, gap_label, gap_item) = if two_rows { (p(10.0), p(5.0), p(12.0)) } else { (p(12.0), p(6.0), p(16.0)) };
+    let div_w = if two_rows { p(1.0).max(1) } else { c.measure("|").0 };
     let agy_label_w = AGY_LABELS.map(|l| c.measure(l).0);
     // Sized for the widest countdown, for the same reason
     let countdown_w = c.measure("(00h00m)").0;
-    if agy_shown() {
-        if n > 0 {
-            width += gap_item + slash_w + gap_item;
+
+    let sys: Vec<usize> = (0..LABELS.len()).filter(|&i| shown(i)).collect();
+    let mut col_label_w = [0; 2];
+    let mut width = 2 * pad;
+    if two_rows {
+        let cols = sys.len().div_ceil(2);
+        for (k, &i) in sys.iter().enumerate() {
+            col_label_w[k % cols] = col_label_w[k % cols].max(label_w[i]);
         }
-        width += agy_label_w.iter().sum::<i32>() + 2 * (2 * gap_label + value_w + countdown_w) + gap_item;
+        if cols > 0 {
+            width += (0..cols).map(|col| col_label_w[col] + gap_label + value_w).sum::<i32>()
+                + (cols as i32 - 1) * gap_item;
+        }
+        if agy_shown() {
+            if cols > 0 {
+                width += gap_item + div_w + gap_item;
+            }
+            let agy_lw = agy_label_w[0].max(agy_label_w[1]);
+            width += agy_lw + gap_label + value_w + gap_label + countdown_w;
+        }
+    } else {
+        let n = sys.len() as i32;
+        if n > 0 {
+            width += sys.iter().map(|&i| label_w[i]).sum::<i32>() + n * (gap_label + value_w) + (n - 1) * gap_item;
+        }
+        if agy_shown() {
+            if n > 0 {
+                width += gap_item + div_w + gap_item;
+            }
+            width += agy_label_w.iter().sum::<i32>() + 2 * (2 * gap_label + value_w + countdown_w) + gap_item;
+        }
     }
-    Layout { pad, gap_label, gap_item, label_w, value_w, slash_w, agy_label_w, countdown_w, width }
+    Layout { two_rows, pad, gap_label, gap_item, label_w, col_label_w, value_w, div_w, agy_label_w, countdown_w, width }
 }
 
 fn load_color(v: f32) -> COLORREF {
@@ -552,7 +596,11 @@ unsafe fn target_rect() -> Option<(HWND, (i32, i32, i32, i32))> {
     let scale = GetDpiForWindow(tray) as f32 / 96.0;
     let l = layout(scale);
     let th = tr.bottom - tr.top;
-    let h = (th - px(12.0, scale)).max(px(24.0, scale)).min(th);
+    let h = if l.two_rows {
+        (th - px(6.0, scale)).max(px(36.0, scale)).min(th)
+    } else {
+        (th - px(12.0, scale)).max(px(24.0, scale)).min(th)
+    };
     let y = tr.top + (th - h) / 2;
     if on_left() {
         // The Widgets button (on unless turned off) takes the left edge of a centered taskbar
@@ -618,38 +666,85 @@ unsafe fn paint(hwnd: HWND) {
     })
     .unwrap_or([None; 4]);
 
-    let y = (c.h - c.measure("0").1) / 2;
-    let mut x = l.pad;
-    for (i, label) in LABELS.iter().enumerate().filter(|&(i, _)| shown(i)) {
-        c.text(x, y, label, LABEL);
-        x += l.label_w[i] + l.gap_label + l.value_w;
-        match vals[i] {
-            Some(v) => c.text_right(x, y, &format!("{v:.0}%"), load_color(v)),
-            None => c.text_right(x, y, "–", LABEL),
-        }
-        x += l.gap_item;
-    }
-    if agy_shown() {
-        if x > l.pad {
-            c.text(x, y, "|", LABEL);
-            x += l.slash_w + l.gap_item;
-        }
-        let q = crate::agy::quota();
-        let now = crate::agy::now();
-        for (i, label) in AGY_LABELS.iter().enumerate() {
-            c.text(x, y, label, LABEL);
-            x += l.agy_label_w[i] + l.gap_label + l.value_w;
-            let group = q.map(|q| if i == 0 { q.gemini } else { q.other });
-            match group.and_then(|g| crate::agy::binding(&g, now)) {
-                Some((left, reset)) => {
-                    c.text_right(x, y, &format!("{left:.0}%"), load_color(100.0 - left));
-                    if let Some(s) = reset {
-                        c.text(x + l.gap_label, y, &format!("({})", crate::agy::countdown(s)), LABEL);
-                    }
+    let text_h = c.measure("0").1;
+    let q = agy_shown().then(crate::agy::quota).flatten();
+    let now = crate::agy::now();
+    if l.two_rows {
+        let row_gap = px(1.0, scale);
+        let y0 = (c.h - (2 * text_h + row_gap)) / 2;
+        let ys = [y0, y0 + text_h + row_gap];
+        let sys: Vec<usize> = (0..LABELS.len()).filter(|&i| shown(i)).collect();
+        let mut x = l.pad;
+        if !sys.is_empty() {
+            let cols = sys.len().div_ceil(2);
+            let col_x = [x, x + l.col_label_w[0] + l.gap_label + l.value_w + l.gap_item];
+            for (k, &i) in sys.iter().enumerate() {
+                let (row, col) = (k / cols, k % cols);
+                let cy = if sys.len() == 1 && !agy_shown() { (c.h - text_h) / 2 } else { ys[row] };
+                c.text(col_x[col], cy, LABELS[i], LABEL);
+                let vx = col_x[col] + l.col_label_w[col] + l.gap_label + l.value_w;
+                match vals[i] {
+                    Some(v) => c.text_right(vx, cy, &format!("{v:.0}%"), load_color(v)),
+                    None => c.text_right(vx, cy, "–", LABEL),
                 }
+            }
+            x = col_x[cols - 1] + l.col_label_w[cols - 1] + l.gap_label + l.value_w + l.gap_item;
+        }
+        if agy_shown() {
+            if !sys.is_empty() {
+                let dy = px(6.0, scale);
+                c.fill(x, dy, l.div_w, c.h - 2 * dy, DIVIDER);
+                x += l.div_w + l.gap_item;
+            }
+            let agy_lw = l.agy_label_w[0].max(l.agy_label_w[1]);
+            for (i, label) in AGY_LABELS.iter().enumerate() {
+                let cy = ys[i];
+                c.text(x, cy, label, LABEL);
+                let vx = x + agy_lw + l.gap_label + l.value_w;
+                let group = q.map(|q| if i == 0 { q.gemini } else { q.other });
+                match group.and_then(|g| crate::agy::binding(&g, now)) {
+                    Some((left, reset)) => {
+                        c.text_right(vx, cy, &format!("{left:.0}%"), load_color(100.0 - left));
+                        if let Some(s) = reset {
+                            c.text(vx + l.gap_label, cy, &format!("({})", crate::agy::countdown(s)), LABEL);
+                        }
+                    }
+                    None => c.text_right(vx, cy, "–", LABEL),
+                }
+            }
+        }
+    } else {
+        let y = (c.h - text_h) / 2;
+        let mut x = l.pad;
+        for (i, label) in LABELS.iter().enumerate().filter(|&(i, _)| shown(i)) {
+            c.text(x, y, label, LABEL);
+            x += l.label_w[i] + l.gap_label + l.value_w;
+            match vals[i] {
+                Some(v) => c.text_right(x, y, &format!("{v:.0}%"), load_color(v)),
                 None => c.text_right(x, y, "–", LABEL),
             }
-            x += l.gap_label + l.countdown_w + l.gap_item;
+            x += l.gap_item;
+        }
+        if agy_shown() {
+            if x > l.pad {
+                c.text(x, y, "|", LABEL);
+                x += l.div_w + l.gap_item;
+            }
+            for (i, label) in AGY_LABELS.iter().enumerate() {
+                c.text(x, y, label, LABEL);
+                x += l.agy_label_w[i] + l.gap_label + l.value_w;
+                let group = q.map(|q| if i == 0 { q.gemini } else { q.other });
+                match group.and_then(|g| crate::agy::binding(&g, now)) {
+                    Some((left, reset)) => {
+                        c.text_right(x, y, &format!("{left:.0}%"), load_color(100.0 - left));
+                        if let Some(s) = reset {
+                            c.text(x + l.gap_label, y, &format!("({})", crate::agy::countdown(s)), LABEL);
+                        }
+                    }
+                    None => c.text_right(x, y, "–", LABEL),
+                }
+                x += l.gap_label + l.countdown_w + l.gap_item;
+            }
         }
     }
     if latest().is_some() {
@@ -699,6 +794,28 @@ unsafe fn context_menu(hwnd: HWND) {
             item(sub, MF_STRING | check(shown(AGY_BIT)) | grayed, ID_SHOW + AGY_BIT, "Antigravity");
         }
         item(menu, MF_POPUP, sub.0 as usize, tr!("Show on taskbar", "Hiển thị trên taskbar", "在工作列上顯示"));
+    }
+    if let Ok(sub) = CreatePopupMenu() {
+        let two = TWO_ROWS.get();
+        item(sub, MF_STRING | check(!two), ID_LAYOUT_1, tr!("1 row", "1 dòng", "單行"));
+        item(sub, MF_STRING | check(two), ID_LAYOUT_2, tr!("2 rows", "2 dòng", "兩行"));
+        item(menu, MF_POPUP, sub.0 as usize, tr!("Layout", "Bố cục", "排版"));
+    }
+    if !packaged() {
+        if let Ok(sub) = CreatePopupMenu() {
+            item(sub, MF_STRING, ID_AGY_REFRESH, tr!("Refresh now", "Cập nhật ngay", "立即更新"));
+            item(sub, MF_SEPARATOR, 0, "");
+            let cur = AGY_MINS.get();
+            for (i, &m) in AGY_INTERVALS.iter().enumerate() {
+                let label = tr!(
+                    if m == 1 { "Every 1 minute".into() } else { format!("Every {m} minutes") },
+                    format!("Mỗi {m} phút"),
+                    format!("每 {m} 分鐘"),
+                );
+                item(sub, MF_STRING | check(cur == m), ID_AGY_INTERVAL + i, &label);
+            }
+            item(menu, MF_POPUP, sub.0 as usize, "Antigravity");
+        }
     }
     if let Ok(sub) = CreatePopupMenu() {
         let left = on_left();
@@ -774,6 +891,22 @@ unsafe fn context_menu(hwnd: HWND) {
             update_position(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
+        id @ (ID_LAYOUT_1 | ID_LAYOUT_2) => {
+            TWO_ROWS.set(id == ID_LAYOUT_2);
+            write_setting(ROWS_VALUE, if TWO_ROWS.get() { 2 } else { 1 });
+            update_position(hwnd);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        ID_AGY_REFRESH => {
+            SetTimer(Some(hwnd), TIMER_AGY, AGY_MINS.get() * 60_000, None);
+            crate::agy::refresh_async();
+        }
+        id if (ID_AGY_INTERVAL..ID_AGY_INTERVAL + AGY_INTERVALS.len()).contains(&id) => {
+            let mins = AGY_INTERVALS[id - ID_AGY_INTERVAL];
+            AGY_MINS.set(mins);
+            write_setting(AGY_INTERVAL_VALUE, mins);
+            SetTimer(Some(hwnd), TIMER_AGY, mins * 60_000, None);
+        }
         id @ (ID_POS_RIGHT | ID_POS_LEFT) => {
             LEFT.set(id == ID_POS_LEFT);
             write_setting(POSITION_VALUE, LEFT.get() as u32);
@@ -814,8 +947,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_TIMER if wp.0 == TIMER_AGY => {
-            // First poll after 3 seconds, then every 5 minutes
-            SetTimer(Some(hwnd), TIMER_AGY, AGY_INTERVAL_MS, None);
+            // First poll after 3 seconds, then at the configured interval
+            SetTimer(Some(hwnd), TIMER_AGY, AGY_MINS.get() * 60_000, None);
             if agy_shown() {
                 crate::agy::refresh_async();
             }
