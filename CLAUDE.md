@@ -78,11 +78,12 @@ default 5), `Position` (0 right, 1 left), `Monitor` (device name like `\\.\DISPL
 - **Other displays.** The bar is owned by the chosen display's taskbar (`Shell_SecondaryTrayWnd`), so
   switching displays destroys and recreates it. Secondary taskbars have no `TrayNotifyWnd`, so the right
   position uses the 300 px fallback there. A missing display falls back to the primary taskbar.
-- **Antigravity CLI isolation.** `agy usage --json` starts configured stdio MCP servers (e.g.
-  `node.exe`), whose grandchildren may spawn detached console windows without `windowsHide`.
-  `src/agy.rs` spawns `agy.exe` on a hidden Win32 desktop (`CreateDesktopW`) with `CREATE_NO_WINDOW`
-  and `SW_HIDE`, inside a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job so no window can ever flash on
-  the user's desktop and the whole child tree is terminated on exit or timeout.
+- **Antigravity CLI console flashes.** Every 15 minutes `agy.exe` spawns a detached auto-updater
+  that triggers Windows Terminal (`CASCADIA_HOSTING_WINDOW_CLASS`) on the interactive desktop even
+  when `agy.exe` runs with `CREATE_NO_WINDOW` (and Windows Terminal ignores `CreateDesktopW`).
+  `src/agy.rs` sets `AGY_CLI_DISABLE_AUTO_UPDATE=true` (plus `NO_UPDATE_NOTIFIER=1` /
+  `npm_config_update_notifier=false` for stdio MCP servers) and wraps `agy.exe` in a
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job so no terminal flashes and no MCP child lingers.
 - **Self-update** can't overwrite a running exe: download `.exe.new`, rename current to `.exe.old`,
   rename new into place, restart with `--after-update`; `.old` is deleted on next start.
 

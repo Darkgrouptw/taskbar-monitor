@@ -2,29 +2,23 @@
 //! shares its sign-in with the Antigravity App. Polled on a worker thread; the bar reads the last
 //! result when it paints.
 
-use std::fs::File;
 use std::io::Read;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::*;
-use windows::Win32::Security::SECURITY_ATTRIBUTES;
-use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::JobObjects::*;
-use windows::Win32::System::Pipes::CreatePipe;
-use windows::Win32::System::StationsAndDesktops::{CreateDesktopW, DESKTOP_CONTROL_FLAGS};
-use windows::Win32::System::Threading::*;
-use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use crate::metrics::{push, Ring};
 
-const TIMEOUT_MS: u32 = 15_000;
-const HIDDEN_DESKTOP: &str = "TaskbarMonitor.Hidden";
-const DESKTOP_ALL: u32 = 0x000F_01FF;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct Window {
@@ -172,160 +166,75 @@ fn find_cli() -> Option<PathBuf> {
     })
 }
 
-struct OwnedHandle(HANDLE);
+struct Job(HANDLE);
 
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-/// One non-interactive Win32 desktop for the life of the process. Any window created by `agy.exe`
-/// or any child/grandchild it spawns (e.g. MCP servers spawning detached console processes) lands
-/// here instead of flashing on the user's visible desktop.
-fn hidden_desktop() -> bool {
-    static DESK: OnceLock<bool> = OnceLock::new();
-    *DESK.get_or_init(|| unsafe {
-        CreateDesktopW(
-            w!("TaskbarMonitor.Hidden"),
-            PCWSTR::null(),
-            None,
-            DESKTOP_CONTROL_FLAGS(0),
-            DESKTOP_ALL,
-            None,
-        )
-        .is_ok()
-    })
-}
-
-fn wide_z(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
-
-/// Run on a hidden desktop, hidden console, inside a kill-on-close Job Object so neither `agy.exe`
-/// nor any MCP child process can flash a console window or linger after exit/timeout.
-fn run(exe: &Path, args: &[&str]) -> Option<String> {
-    unsafe {
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: std::ptr::null_mut(),
-            bInheritHandle: TRUE,
-        };
-        let mut r_pipe = HANDLE::default();
-        let mut w_pipe = HANDLE::default();
-        CreatePipe(&mut r_pipe, &mut w_pipe, Some(&sa), 0).ok()?;
-        let _ = SetHandleInformation(r_pipe, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
-        let w_pipe = OwnedHandle(w_pipe);
-        // Transfer read end to File so it closes automatically when the reader thread ends
-        let mut out_file = File::from_raw_handle(r_pipe.0 as _);
-
-        let nul_in = CreateFileW(
-            w!("NUL"),
-            FILE_GENERIC_READ.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            Some(&sa),
-            OPEN_EXISTING,
-            Default::default(),
-            None,
-        )
-        .ok()
-        .map(OwnedHandle);
-        let nul_err = CreateFileW(
-            w!("NUL"),
-            FILE_GENERIC_WRITE.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            Some(&sa),
-            OPEN_EXISTING,
-            Default::default(),
-            None,
-        )
-        .ok()
-        .map(OwnedHandle);
-
-        let job = CreateJobObjectW(None, PCWSTR::null()).ok().map(OwnedHandle);
-        if let Some(ref j) = job {
+impl Job {
+    fn new(child_handle: HANDLE) -> Option<Self> {
+        unsafe {
+            let h = CreateJobObjectW(None, PCWSTR::null()).ok()?;
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             let _ = SetInformationJobObject(
-                j.0,
+                h,
                 JobObjectExtendedLimitInformation,
                 &info as *const _ as *const _,
                 size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             );
+            let _ = AssignProcessToJobObject(h, child_handle);
+            Some(Self(h))
         }
-
-        let mut desktop = hidden_desktop().then(|| wide_z(HIDDEN_DESKTOP));
-        let si = STARTUPINFOW {
-            cb: size_of::<STARTUPINFOW>() as u32,
-            lpDesktop: desktop.as_mut().map_or(PWSTR::null(), |d| PWSTR(d.as_mut_ptr())),
-            dwFlags: STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW,
-            wShowWindow: SW_HIDE.0 as u16,
-            hStdInput: nul_in.as_ref().map_or(HANDLE::default(), |h| h.0),
-            hStdOutput: w_pipe.0,
-            hStdError: nul_err.as_ref().map_or(HANDLE::default(), |h| h.0),
-            ..Default::default()
-        };
-
-        let mut cmdline = format!("\"{}\"", exe.to_string_lossy());
-        for a in args {
-            cmdline.push(' ');
-            cmdline.push_str(a);
-        }
-        let mut cmd_w = wide_z(&cmdline);
-        let app_w = wide_z(&exe.to_string_lossy());
-        let cwd_w = std::env::var_os("USERPROFILE").map(|p| wide_z(&p.to_string_lossy()));
-
-        let mut pi = PROCESS_INFORMATION::default();
-        let created = CreateProcessW(
-            PCWSTR(app_w.as_ptr()),
-            Some(PWSTR(cmd_w.as_mut_ptr())),
-            None,
-            None,
-            true,
-            CREATE_NO_WINDOW | CREATE_SUSPENDED,
-            None,
-            cwd_w.as_ref().map_or(PCWSTR::null(), |c| PCWSTR(c.as_ptr())),
-            &si,
-            &mut pi,
-        );
-        // Drop parent's copy of the write end right away so EOF fires once child tree exits
-        drop(w_pipe);
-        drop(nul_in);
-        drop(nul_err);
-        if created.is_err() {
-            return None;
-        }
-        let proc = OwnedHandle(pi.hProcess);
-        let thread = OwnedHandle(pi.hThread);
-        if let Some(ref j) = job {
-            let _ = AssignProcessToJobObject(j.0, proc.0);
-        }
-        ResumeThread(thread.0);
-
-        let reader = std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = out_file.read_to_string(&mut s);
-            s
-        });
-
-        let waited = WaitForSingleObject(proc.0, TIMEOUT_MS);
-        let mut exit_code = 1u32;
-        let ok = waited == WAIT_OBJECT_0 && GetExitCodeProcess(proc.0, &mut exit_code).is_ok() && exit_code == 0;
-        if !ok {
-            let _ = TerminateProcess(proc.0, 1);
-        }
-        // Closing the Job kills any lingering MCP child (e.g. node.exe) holding the pipe open
-        drop(job);
-        drop(thread);
-        drop(proc);
-
-        let s = reader.join().ok()?;
-        ok.then_some(s)
     }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Run without a console window, with CLI/MCP auto-updaters disabled so nothing spawns a detached
+/// console (which Windows 11 delegates to Windows Terminal on the visible desktop). A kill-on-close
+/// Job Object terminates the whole child tree (including MCP servers) on exit or timeout.
+fn run(exe: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .env("NO_UPDATE_NOTIFIER", "1")
+        .env("npm_config_update_notifier", "false")
+        .creation_flags(CREATE_NO_WINDOW);
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        cmd.current_dir(home);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let _job = Job::new(HANDLE(child.as_raw_handle()));
+    // Read on another thread so a full pipe can't stall the child while we wait for it
+    let mut out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    // Close Job before joining reader so any lingering MCP child holding stdout is terminated first
+    drop(_job);
+    let s = reader.join().ok()?;
+    status.success().then_some(s)
 }
 
 /// `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[
