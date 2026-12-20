@@ -72,6 +72,8 @@ const HOT: COLORREF = rgb(0xff, 0x6b, 0x6b);
 const UPDATE_DOT: COLORREF = rgb(0x4f, 0xa3, 0xff);
 
 const LABELS: [&str; 4] = ["CPU", "GPU", "VRAM", "RAM"];
+/// Two-row order: CPU/RAM in column 0, GPU/VRAM in column 1.
+const TWO_ROW_ORDER: [usize; 4] = [0, 1, 3, 2];
 const ID_SHOW: usize = 120; // + index into LABELS, or + AGY_BIT
 /// Bit in SHOWN, after the LABELS bits, for the Antigravity quota.
 const AGY_BIT: usize = 4;
@@ -448,7 +450,7 @@ fn layout(scale: f32) -> Layout {
     // Sized for the widest countdown, for the same reason
     let countdown_w = c.measure("(00h00m)").0;
 
-    let sys: Vec<usize> = (0..LABELS.len()).filter(|&i| shown(i)).collect();
+    let sys: Vec<usize> = TWO_ROW_ORDER.into_iter().filter(|&i| shown(i)).collect();
     let mut col_label_w = [0; 2];
     let mut width = 2 * pad;
     if two_rows {
@@ -673,7 +675,7 @@ unsafe fn paint(hwnd: HWND) {
         let row_gap = px(1.0, scale);
         let y0 = (c.h - (2 * text_h + row_gap)) / 2;
         let ys = [y0, y0 + text_h + row_gap];
-        let sys: Vec<usize> = (0..LABELS.len()).filter(|&i| shown(i)).collect();
+        let sys: Vec<usize> = TWO_ROW_ORDER.into_iter().filter(|&i| shown(i)).collect();
         let mut x = l.pad;
         if !sys.is_empty() {
             let cols = sys.len().div_ceil(2);
@@ -780,18 +782,14 @@ unsafe fn context_menu(hwnd: HWND) {
     }
     item(menu, MF_SEPARATOR, 0, "");
     let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
+    // Count only what can appear: the Store build never shows AI quotas
+    let visible = if packaged() { SHOWN.get() & !(1 << AGY_BIT) } else { SHOWN.get() };
+    let last = visible.count_ones() == 1;
     if let Ok(sub) = CreatePopupMenu() {
-        // Count only what can appear: the Store build never shows the Antigravity quota
-        let visible = if packaged() { SHOWN.get() & !(1 << AGY_BIT) } else { SHOWN.get() };
-        let last = visible.count_ones() == 1;
         for (i, label) in LABELS.iter().enumerate() {
             // The last metric left can't be turned off, or the bar would be empty
             let grayed = if last && shown(i) { MF_GRAYED } else { MF_ENABLED };
             item(sub, MF_STRING | check(shown(i)) | grayed, ID_SHOW + i, label);
-        }
-        if !packaged() {
-            let grayed = if last && shown(AGY_BIT) { MF_GRAYED } else { MF_ENABLED };
-            item(sub, MF_STRING | check(shown(AGY_BIT)) | grayed, ID_SHOW + AGY_BIT, "Antigravity");
         }
         item(menu, MF_POPUP, sub.0 as usize, tr!("Show on taskbar", "Hiển thị trên taskbar", "在工作列上顯示"));
     }
@@ -802,9 +800,17 @@ unsafe fn context_menu(hwnd: HWND) {
         item(menu, MF_POPUP, sub.0 as usize, tr!("Layout", "Bố cục", "排版"));
     }
     if !packaged() {
-        if let Ok(sub) = CreatePopupMenu() {
-            item(sub, MF_STRING, ID_AGY_REFRESH, tr!("Refresh now", "Cập nhật ngay", "立即更新"));
-            item(sub, MF_SEPARATOR, 0, "");
+        if let (Ok(ai), Ok(agy)) = (CreatePopupMenu(), CreatePopupMenu()) {
+            let grayed = if last && shown(AGY_BIT) { MF_GRAYED } else { MF_ENABLED };
+            item(
+                agy,
+                MF_STRING | check(shown(AGY_BIT)) | grayed,
+                ID_SHOW + AGY_BIT,
+                tr!("Show on taskbar", "Hiển thị trên taskbar", "在工作列上顯示"),
+            );
+            item(agy, MF_SEPARATOR, 0, "");
+            item(agy, MF_STRING, ID_AGY_REFRESH, tr!("Refresh now", "Cập nhật ngay", "立即更新"));
+            item(agy, MF_SEPARATOR, 0, "");
             let cur = AGY_MINS.get();
             for (i, &m) in AGY_INTERVALS.iter().enumerate() {
                 let label = tr!(
@@ -812,9 +818,10 @@ unsafe fn context_menu(hwnd: HWND) {
                     format!("Mỗi {m} phút"),
                     format!("每 {m} 分鐘"),
                 );
-                item(sub, MF_STRING | check(cur == m), ID_AGY_INTERVAL + i, &label);
+                item(agy, MF_STRING | check(cur == m), ID_AGY_INTERVAL + i, &label);
             }
-            item(menu, MF_POPUP, sub.0 as usize, "Antigravity");
+            item(ai, MF_POPUP, agy.0 as usize, "Antigravity");
+            item(menu, MF_POPUP, ai.0 as usize, "AI");
         }
     }
     if let Ok(sub) = CreatePopupMenu() {

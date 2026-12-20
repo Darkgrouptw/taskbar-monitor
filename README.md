@@ -1,88 +1,68 @@
-# Taskbar Monitor
+# Taskbar Monitor (Darkgrouptw Fork)
 
-Shows CPU, GPU, VRAM and RAM usage right on the Windows taskbar. Click it for details.
+Lightweight Windows 11 taskbar overlay for **CPU, RAM, GPU, VRAM**, and **Antigravity AI quota** — forked from [kieusonlam/taskbar-monitor](https://github.com/kieusonlam/taskbar-monitor).
 
 ![Metrics bar on the taskbar](docs/taskbar.png)
 
 ![Detail panel](docs/popup.png)
 
-## Features
+## What's New in This Fork
 
-- **Lightweight**: a single ~350 KB exe using about 6 MB of RAM. No installer, no admin rights, no driver.
-- **Same numbers as Task Manager**: CPU and GPU come from Performance Counters (PDH). Works with NVIDIA, AMD and Intel graphics, including multi-GPU laptops.
-- **Detail panel**: per-thread CPU load, clock speed, RAM and commit charge, 3D / Copy / Video load per GPU, VRAM, and 60-second history graphs.
-- Choose which metrics appear on the bar (CPU, GPU, VRAM, RAM) from the right-click menu. CPU, GPU and RAM are shown by default.
-- **Antigravity quota**: after a `|` divider, the remaining percentage of the Gemini and the Claude/GPT quota, each with the time until it resets, e.g. `Gemini 82% (3h12m)`. Each group shows whichever of its five-hour and weekly limits has less left. Needs the [Antigravity CLI](https://antigravity.google/docs/getting-started) 1.5.22 or later, signed in. Choose 1 / 3 / 5 / 15-minute polling or refresh on demand under **Antigravity** in the right-click menu; click the bar to see both 5-hour and weekly breakdowns plus history graphs in the detail panel.
-- Switch between **1 row** and **2 rows** (2×2 system metrics beside stacked Gemini / Claude rows) under **Layout** in the right-click menu.
-- Place the bar next to the notification area (default) or at the left edge of the taskbar, which is empty when the taskbar icons are centered.
-- With several displays, choose which display's taskbar the bar sits on (needs **Show my taskbar on all displays** turned on).
-- Values ≥ 60% turn yellow, ≥ 85% turn red.
-- Hides automatically while a game or video is fullscreen.
-- Stays up to date: through the Microsoft Store, or from GitHub Releases for the manual download.
+- **Multi-display support (`Display`)**: Pin the bar to any connected monitor's taskbar from the right-click menu (requires Windows' **Show my taskbar on all displays** enabled; falls back to the primary display if disconnected).
+- **Compact 2-row layout (`Layout`)**: Displays `CPU / RAM` and `GPU / VRAM` in a 2×2 grid beside stacked `Gemini / Claude` quota rows — cuts bar width in half. Switch anytime between **2 rows** (default) and **1 row**.
+- **Antigravity quota & detail panel (`AI → Antigravity`)**:
+  - Shows remaining `%` and reset countdown for **Gemini** and **Claude/GPT** after a `|` divider (automatically displays whichever of the 5-hour or weekly limit has less left).
+  - Configurable polling interval (**1 / 3 / 5 / 15 minutes**) plus **Refresh now** on demand; runs silently in the background with no flashing console windows.
+  - Clicking the bar opens a 3rd column in the detail panel with **5-hour / weekly** progress bars, reset countdowns, and **60-poll history graphs**.
+  - Requires [Antigravity CLI](https://antigravity.google/docs/getting-started) `v1.5.22+` (signed in; shares sign-in with the Antigravity App).
+- **Traditional Chinese (`繁體中文`)**: Added alongside English and Vietnamese, with automatic detection for Taiwan / Hong Kong / Macao Windows display languages and `Microsoft JhengHei UI` font rendering.
+- **Fork self-updates**: Checks and updates directly from `Darkgrouptw/taskbar-monitor` Releases (`v0.2.4-r0001`, `r0002`, …).
 
-The interface is available in English, Vietnamese and Traditional Chinese. It follows the Windows display language by default and can be changed from the right-click menu.
+## How to Use
 
-## Install
-
-From the [Microsoft Store](https://apps.microsoft.com/detail/9MVC9WD60H1S), or with winget:
-
-```
-winget install 9MVC9WD60H1S --source msstore
-```
-
-Or manually:
+### Quick Start
 
 1. Download `taskbar-monitor.exe` from [Releases](https://github.com/Darkgrouptw/taskbar-monitor/releases/latest).
-2. Put it in a permanent folder, e.g. `%LOCALAPPDATA%\Programs\TaskbarMonitor\`, and run it.
-3. Right-click the bar and choose **Start with Windows**.
+2. Place it in a permanent folder (e.g. `%LOCALAPPDATA%\Programs\TaskbarMonitor\`) and run it.
+   - If SmartScreen warns on first run (unsigned exe), click **More info → Run anyway**.
+3. Right-click the bar and turn on **Start with Windows**.
+4. *(Optional)* To show Antigravity quota, install the [Antigravity CLI](https://antigravity.google/docs/getting-started) (`v1.5.22+`) and make sure **AI → Antigravity → Show on taskbar** is checked.
 
-The exe is not code-signed yet, so SmartScreen may warn on first run: click **More info**, then **Run anyway**.
-
-## Usage
+### Controls
 
 | Action | Result |
 |---|---|
-| Left-click the bar | Open / close the detail panel |
-| Esc or click elsewhere | Close the detail panel |
-| Right-click the bar | Menu: check for updates, metrics shown on the taskbar, layout, Antigravity refresh, position, display, start with Windows, language, exit |
+| **Left-click** the bar | Open / close the detail panel (CPU, RAM, System, GPU, Antigravity) |
+| **Esc** or click elsewhere | Close the detail panel |
+| **Right-click** the bar | Open settings menu |
 
 ![Right-click menu](docs/menu.png)
 
-## Updates
+### Right-Click Menu
 
-The Microsoft Store version is updated by the Store. The rest of this section applies to the manual download.
+| Item | Description |
+|---|---|
+| **Check for updates** | Check GitHub Releases (or download & restart when a newer version is available) |
+| **Show on taskbar** | Toggle **CPU**, **GPU**, **VRAM**, and **RAM** |
+| **Layout** | Switch between **2 rows** (default) and **1 row** |
+| **AI** | AI quota providers — **Antigravity** (**Show on taskbar**, **Refresh now**, **Every 1 / 3 / 5 / 15 minutes**) |
+| **Position** | **Right, next to the notification area** (default) or **Left edge of the taskbar** (centered taskbar only) |
+| **Display** | Pick which monitor's taskbar the bar is pinned to (e.g. `Display 1`, `Display 2 (primary)`) |
+| **Start with Windows** | Launch automatically at Windows sign-in |
+| **Language** | **Automatic (Windows)**, **English**, **Tiếng Việt**, **繁體中文** |
+| **Exit** | Close Taskbar Monitor |
 
-The app checks for a new release 15 seconds after starting and then once a day. When one is available, a blue dot appears in the corner of the bar; right-click and choose **Update to vX.Y.Z**, and the app downloads the new exe, swaps it in and restarts.
+> Values turn **yellow** at ≥ 60% load (or ≤ 40% quota remaining) and **red** at ≥ 85% load (or ≤ 15% quota remaining). The bar hides automatically when a fullscreen app or video is active on its monitor.
 
-Headless update, for scripts or deploying to many machines:
-
-```
-taskbar-monitor.exe --update
-```
-
-Exit code: `0` already up to date, `10` updated, `1` error.
-
-## Build from source
+## Build from Source
 
 Requires Rust with the MSVC toolchain:
 
-```
+```powershell
 cargo build --release
 ```
 
-The binary is written to `target\release\taskbar-monitor.exe`.
-
-## Releasing
-
-1. Bump `version` in `Cargo.toml` and commit.
-2. Push a matching tag: `git tag v0.2.0 && git push origin v0.2.0`.
-3. GitHub Actions builds the exe and publishes the release. Installed copies pick it up within a day.
-
-## Limitations
-
-- Windows 11 no longer allows embedding into the taskbar, so the bar is a separate window placed over the taskbar. It appears on one taskbar at a time (the primary display's by default).
-- The left position is only available with centered taskbar icons (with left-aligned icons the Start button is there). If the Widgets button is shown, the bar leaves room for it at a fixed width.
-- No temperatures yet: reading CPU temperature requires a kernel driver.
+Output binary: `target\release\taskbar-monitor.exe`.
 
 ## License
 
