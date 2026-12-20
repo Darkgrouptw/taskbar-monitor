@@ -1,7 +1,7 @@
 //! Detail panel shown when the bar is clicked. Two columns: CPU, RAM and system on the left; GPUs on the right.
 //! Closes on focus loss or Esc.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -32,9 +32,12 @@ const C_VRAM: COLORREF = rgb(0xf5, 0xa5, 0x24);
 const COL_W: f32 = 300.0;
 const GUTTER: f32 = 32.0;
 const PAD: f32 = 16.0;
+const AI_TABS: [&str; 1] = ["Antigravity"];
 
 thread_local! {
     static HIDDEN_AT: Cell<u64> = const { Cell::new(0) };
+    static ACTIVE_AI_TAB: Cell<usize> = const { Cell::new(0) };
+    static AI_TAB_RECTS: RefCell<Vec<RECT>> = const { RefCell::new(Vec::new()) };
 }
 
 pub unsafe fn create(hinst: HINSTANCE) -> Result<HWND> {
@@ -207,14 +210,16 @@ fn draw(c: &Canvas, s: f32, m: &Monitor) -> i32 {
     }
     let right_h = d.y;
 
-    // Third column: Antigravity quota (when enabled)
+    // Third column: AI tabs (when enabled)
     let mut agy_h = 0;
+    let mut tab_rects = Vec::new();
     if has_agy() {
         d.x = pad + 2 * (col_w + px(GUTTER, s));
         d.y = pad;
+        let active = ACTIVE_AI_TAB.get().min(AI_TABS.len() - 1);
+        tab_rects = d.tabs(&AI_TABS, active, C_CPU);
         let agy = crate::agy::state();
         let now = crate::agy::now();
-        d.header("Antigravity", "", TEXT);
         let updated = if crate::agy::busy() {
             tr!("Updating…", "Đang cập nhật…", "更新中…").into()
         } else {
@@ -263,6 +268,9 @@ fn draw(c: &Canvas, s: f32, m: &Monitor) -> i32 {
         agy_h = d.y;
     }
 
+    if c.h > 1 {
+        AI_TAB_RECTS.set(tab_rects);
+    }
     let h = left_h.max(right_h).max(agy_h) + pad;
     // Column dividers
     let div_w = px(1.0, s).max(1);
@@ -309,6 +317,31 @@ impl<'a> Doc<'a> {
         self.c.font(&self.big);
         self.c.text_right(self.x + self.w, self.y, value, color);
         self.y += self.p(30.0);
+    }
+
+    /// Clickable tab strip at the top of a column; returns each tab's hit rectangle.
+    fn tabs(&mut self, labels: &[&str], active: usize, accent: COLORREF) -> Vec<RECT> {
+        self.c.font(&self.title);
+        let h = self.p(28.0);
+        let pad_x = self.p(10.0);
+        let accent_h = self.p(2.0).max(2);
+        let (_, th) = self.c.measure("Ag");
+        self.c.fill(self.x, self.y + h - self.p(1.0).max(1), self.w, self.p(1.0).max(1), DIV);
+        let mut rects = Vec::with_capacity(labels.len());
+        let mut tx = self.x;
+        for (i, label) in labels.iter().enumerate() {
+            let tw = self.c.measure(label).0 + 2 * pad_x;
+            if i == active {
+                self.c.fill(tx, self.y, tw, h, PANEL);
+                self.c.fill(tx, self.y + h - accent_h, tw, accent_h, accent);
+            }
+            let ty = self.y + (h - accent_h - th) / 2;
+            self.c.text(tx + pad_x, ty, label, if i == active { TEXT } else { DIM });
+            rects.push(RECT { left: tx, top: self.y, right: tx + tw, bottom: self.y + h });
+            tx += tw + self.p(4.0);
+        }
+        self.y += h + self.p(10.0);
+        rects
     }
 
     /// Dim label on the left, bright value on the right.
@@ -428,6 +461,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_PAINT => paint(hwnd),
         WM_ERASEBKGND => return LRESULT(1),
+        WM_LBUTTONUP => {
+            let (x, y) = ((lp.0 as i16) as i32, ((lp.0 >> 16) as i16) as i32);
+            let hit = AI_TAB_RECTS.with_borrow(|rs| {
+                rs.iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+            });
+            if let Some(i) = hit {
+                if ACTIVE_AI_TAB.replace(i) != i {
+                    place(hwnd);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+        }
         WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => hide(hwnd),
         WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => hide(hwnd),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),

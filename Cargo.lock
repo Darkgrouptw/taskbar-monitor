@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "taskbar-monitor"
-version = "0.2.4-r0003"
+version = "0.2.4-r0004"
 dependencies = [
  "windows",
 ]
