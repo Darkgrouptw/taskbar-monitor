@@ -35,7 +35,7 @@ that started it.
 | `src/gdi.rs` | Double-buffered GDI drawing helpers, DPI scaling (`px`) |
 | `src/i18n.rs` | English/Vietnamese/Traditional Chinese; `tr!("English", "Tiếng Việt", "繁體中文")` for every UI string |
 | `src/update.rs` | GitHub self-update (`.exe.new` / `.exe.old` rename dance) |
-| `src/agy.rs` | Antigravity quota: runs `agy usage --json` on a worker thread (1/3/5/15 min), stores 60-poll history |
+| `src/agy.rs` | Antigravity quota (`agy usage --json`, 60-poll history) and cached 7-day token stats (`transcript.jsonl`) |
 | `src/autostart.rs` | Run key, or StartupTask when packaged |
 | `src/package.rs` | `packaged()`: is the process running from its MSIX |
 | `store/` | MSIX manifest, build script, logo generator, Store listing text |

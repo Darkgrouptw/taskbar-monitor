@@ -13,7 +13,7 @@ Lightweight Windows 11 taskbar overlay for **CPU, RAM, GPU, VRAM**, and **Antigr
 - **Antigravity quota & detail panel (`AI → Antigravity`)**:
   - Shows remaining `%` and reset countdown for **Gemini** and **Claude/GPT** after a `|` divider (automatically displays whichever of the 5-hour or weekly limit has less left).
   - Configurable polling interval (**1 / 3 / 5 / 15 minutes**) plus **Refresh now** on demand; runs silently in the background with no flashing console windows.
-  - Clicking the bar opens a 3rd column in the detail panel with **5-hour / weekly** progress bars, reset countdowns, and **60-poll history graphs**.
+  - Clicking the bar opens a 3rd column in the detail panel with **AI tabs** (`Antigravity`), **5-hour / weekly** progress bars, reset countdowns, **60-poll history graphs**, and **Today / 7-day token usage** with a daily bar chart (read from local `transcript.jsonl` logs).
   - Requires [Antigravity CLI](https://antigravity.google/docs/getting-started) `v1.5.22+` (signed in; shares sign-in with the Antigravity App).
 - **Traditional Chinese (`繁體中文`)**: Added alongside English and Vietnamese, with automatic detection for Taiwan / Hong Kong / Macao Windows display languages and `Microsoft JhengHei UI` font rendering.
 - **Fork self-updates**: Checks and updates directly from `Darkgrouptw/taskbar-monitor` Releases (`v0.2.4-r0001`, `r0002`, …).

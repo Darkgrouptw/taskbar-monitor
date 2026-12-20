@@ -1,6 +1,6 @@
 [package]
 name = "taskbar-monitor"
-version = "0.2.4-r0004"
+version = "0.2.4-r0005"
 edition = "2021"
 
 [dependencies.windows]

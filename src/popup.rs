@@ -265,6 +265,20 @@ fn draw(c: &Canvas, s: f32, m: &Monitor) -> i32 {
             };
             d.line(msg, "");
         }
+        if agy.tokens.days[6].month > 0 {
+            d.divider();
+            d.header(
+                tr!("Tokens (7d)", "Token (7 ngày)", "Token 用量（7 天）"),
+                &fmt_tokens(agy.tokens.week_total(), false),
+                C_CPU,
+            );
+            d.line(tr!("Today", "Hôm nay", "今日"), &fmt_tokens(agy.tokens.today().total, false));
+            d.line(
+                tr!("Direct (in + out, 7d)", "Trực tiếp (7 ngày)", "新增輸入／輸出（7 天）"),
+                &fmt_tokens(agy.tokens.week_direct(), false),
+            );
+            d.token_bars(&agy.tokens.days);
+        }
         agy_h = d.y;
     }
 
@@ -401,6 +415,59 @@ impl<'a> Doc<'a> {
         self.y += rows as i32 * (bh + gap) + self.p(2.0);
     }
 
+    /// 7-day vertical token bar chart (oldest left, today right). Bright base = direct in+out, muted top = cache read.
+    fn token_bars(&mut self, days: &[crate::agy::DayTokens; 7]) {
+        let box_y = self.y + self.p(4.0);
+        let box_h = self.p(58.0);
+        self.c.fill(self.x, box_y, self.w, box_h, PANEL);
+
+        let small = Font::new(self.p(10.5).max(9), 400);
+        self.c.font(&small);
+        let (_, lh) = self.c.measure("0");
+
+        let pad_x = self.p(6.0);
+        let pad_top = lh + self.p(4.0);
+        let pad_bot = self.p(4.0);
+        let max_bh = (box_h - pad_top - pad_bot).max(self.p(10.0));
+        let gap = self.p(6.0).max(2);
+        let bw = (self.w - 2 * pad_x - 6 * gap) / 7;
+        let x0 = self.x + (self.w - (7 * bw + 6 * gap)) / 2;
+        let base_y = box_y + box_h - pad_bot;
+        let max_v = days.iter().map(|d| d.total).max().unwrap_or(0).max(1);
+        let cache_col = blend(C_CPU, PANEL, 0.50);
+
+        for (i, d) in days.iter().enumerate() {
+            let bx = x0 + i as i32 * (bw + gap);
+            let lbl_col = if i == 6 { TEXT } else { DIM };
+            if d.total > 0 {
+                let bh = ((max_bh as f64 * d.total as f64 / max_v as f64).round() as i32)
+                    .max(self.p(2.0).max(2))
+                    .min(max_bh);
+                self.c.fill(bx, base_y - bh, bw, bh, cache_col);
+                let dh = if d.direct > 0 {
+                    ((bh as f64 * d.direct as f64 / d.total as f64).round() as i32)
+                        .max(self.p(1.5).max(1))
+                        .min(bh)
+                } else {
+                    0
+                };
+                self.c.fill(bx, base_y - dh, bw, dh, C_CPU);
+                let val = fmt_tokens(d.total, true);
+                let (vw, _) = self.c.measure(&val);
+                let vy = (base_y - bh - lh - self.p(1.0)).max(box_y + self.p(1.0));
+                self.c.text(bx + (bw - vw) / 2, vy, &val, lbl_col);
+            } else {
+                self.c.fill(bx, base_y - 1, bw, 1, TRACK);
+            }
+            let day_lbl = format!("{}/{}", d.month, d.day);
+            let (dw, _) = self.c.measure(&day_lbl);
+            self.c.text(bx + (bw - dw) / 2, box_y + box_h + self.p(3.0), &day_lbl, lbl_col);
+        }
+        // Deselect `small` before it drops (DeleteObject fails on a selected font)
+        self.c.font(&self.body);
+        self.y = box_y + box_h + lh + self.p(6.0);
+    }
+
     fn divider(&mut self) {
         self.y += self.p(10.0);
         self.c.fill(self.x, self.y, self.w, self.p(1.0).max(1), DIV);
@@ -434,6 +501,20 @@ fn thousands(n: u64) -> String {
         out.push(ch);
     }
     out
+}
+
+fn fmt_tokens(n: u64, compact: bool) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.1}B", n as f64 / 1e9)
+    } else if n >= 10_000_000 && compact {
+        format!("{:.0}M", n as f64 / 1e6)
+    } else if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else if n >= 1_000 {
+        format!("{:.0}K", n as f64 / 1e3)
+    } else {
+        n.to_string()
+    }
 }
 
 fn ago(secs: u64) -> String {

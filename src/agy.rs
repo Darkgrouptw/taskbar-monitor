@@ -2,7 +2,9 @@
 //! shares its sign-in with the Antigravity App. Polled on a worker thread; the bar reads the last
 //! result when it paints.
 
-use std::io::Read;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -12,8 +14,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, SYSTEMTIME};
 use windows::Win32::System::JobObjects::*;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 
 use crate::metrics::{push, Ring};
 
@@ -38,12 +41,43 @@ pub struct Quota {
     pub other: Group,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct DayTokens {
+    pub month: u8,
+    pub day: u8,
+    /// input + cache_read + output
+    pub total: u64,
+    /// input + output (excluding cache_read)
+    pub direct: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct TokenStats {
+    /// Oldest (today - 6) .. newest (today), bucketed in local time.
+    pub days: [DayTokens; 7],
+}
+
+impl TokenStats {
+    pub fn today(&self) -> DayTokens {
+        self.days[6]
+    }
+
+    pub fn week_total(&self) -> u64 {
+        self.days.iter().map(|d| d.total).sum()
+    }
+
+    pub fn week_direct(&self) -> u64 {
+        self.days.iter().map(|d| d.direct).sum()
+    }
+}
+
 #[derive(Clone)]
 pub struct State {
     pub quota: Option<Quota>,
     pub updated_at: Option<u64>,
     /// Remaining % (0..100) over the last 60 polls: [group (0=gemini, 1=other)][window (0=5h, 1=weekly)].
     pub hist: [[Ring; 2]; 2],
+    pub tokens: TokenStats,
 }
 
 impl State {
@@ -52,6 +86,9 @@ impl State {
             quota: None,
             updated_at: None,
             hist: [[Ring::new(), Ring::new()], [Ring::new(), Ring::new()]],
+            tokens: TokenStats {
+                days: [DayTokens { month: 0, day: 0, total: 0, direct: 0 }; 7],
+            },
         }
     }
 }
@@ -95,8 +132,10 @@ pub fn refresh_async() {
     std::thread::spawn(|| {
         let q = fetch();
         let t = now();
+        let tok = scan_tokens(t);
         if let Ok(mut s) = STATE.lock() {
             record(&mut s, q, t);
+            s.tokens = tok;
         }
         BUSY.store(false, Ordering::SeqCst);
     });
@@ -291,18 +330,143 @@ fn field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     }
 }
 
+/// Days since 1970-01-01 (Howard Hinnant's days_from_civil).
+fn days_from_civil(y: i64, mo: i64, d: i64) -> i64 {
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((mo + 9) % 12) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// Inverse of `days_from_civil`: returns (month 1..12, day 1..31).
+fn civil_from_days(z: i64) -> (u8, u8) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (m as u8, d as u8)
+}
+
+fn systemtime_to_unix(st: SYSTEMTIME) -> i64 {
+    days_from_civil(st.wYear as i64, st.wMonth as i64, st.wDay as i64) * 86_400
+        + st.wHour as i64 * 3600
+        + st.wMinute as i64 * 60
+        + st.wSecond as i64
+}
+
+fn local_offset_secs() -> i64 {
+    unsafe {
+        let local = GetLocalTime();
+        let utc = GetSystemTime();
+        // Round to nearest minute so a 1-second boundary tick between the two calls can't skew it
+        ((systemtime_to_unix(local) - systemtime_to_unix(utc) + 30) / 60) * 60
+    }
+}
+
 /// "2026-12-02T14:00:00Z" (UTC, as the CLI writes it) to Unix seconds.
 fn unix_time(s: &str) -> Option<u64> {
     let n = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
     let (y, mo, d) = (n(0, 4)?, n(5, 7)?, n(8, 10)?);
     let (h, mi, sec) = (n(11, 13)?, n(14, 16)?, n(17, 19)?);
-    // Days since 1970-01-01 (Howard Hinnant's days_from_civil)
-    let y = if mo <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * ((mo + 9) % 12) + 2) / 5 + d - 1;
-    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
-    u64::try_from(days * 86_400 + h * 3600 + mi * 60 + sec).ok()
+    u64::try_from(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + sec).ok()
+}
+
+type TranscriptCache = HashMap<PathBuf, (u64, Option<SystemTime>, Vec<(i64, u64, u64)>)>;
+static TRANSCRIPT_CACHE: Mutex<Option<TranscriptCache>> = Mutex::new(None);
+
+/// Parse one JSONL line from Antigravity's `transcript.jsonl`.
+/// Returns `(utc_unix_secs, total_tokens, direct_tokens)` for `PLANNER_RESPONSE` rows.
+fn parse_transcript_line(line: &str) -> Option<(u64, u64, u64)> {
+    // Metadata & token counts sit at the start of the JSON object, before thinking/content prose
+    let mut cut = line.len().min(512);
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let head = &line[..cut];
+    if !head.contains("\"PLANNER_RESPONSE\"") {
+        return None;
+    }
+    let ts = field(head, "created_at").and_then(unix_time)?;
+    let num = |k| field(head, k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let input = num("input_tokens");
+    let cache_read = num("cache_read_tokens");
+    let output = num("output_tokens");
+    let direct = input.saturating_add(output);
+    let total = direct.saturating_add(cache_read);
+    (total > 0).then_some((ts, total, direct))
+}
+
+/// Scan local Antigravity `transcript.jsonl` logs for the last 7 local days, caching unchanged files
+/// by `(len, mtime)` so subsequent polls only re-read active conversations.
+fn scan_tokens(now_utc: u64) -> TokenStats {
+    let offset = local_offset_secs();
+    let today = (now_utc as i64 + offset).div_euclid(86_400);
+    let start_day = today - 6;
+    let mut stats = TokenStats::default();
+    for i in 0..7 {
+        let (month, day) = civil_from_days(start_day + i as i64);
+        stats.days[i].month = month;
+        stats.days[i].day = day;
+    }
+
+    let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
+        return stats;
+    };
+    let cutoff = SystemTime::now().checked_sub(Duration::from_secs(8 * 86_400));
+    let mut cache_guard = match TRANSCRIPT_CACHE.lock() {
+        Ok(g) => g,
+        Err(_) => return stats,
+    };
+    let cache = cache_guard.get_or_insert_with(HashMap::new);
+
+    for rel in [r".gemini\antigravity\brain", r".gemini\antigravity-cli\brain"] {
+        let Ok(dirs) = std::fs::read_dir(home.join(rel)) else { continue };
+        for entry in dirs.flatten() {
+            let path = entry.path().join(r".system_generated\logs\transcript.jsonl");
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            let mtime = meta.modified().ok();
+            if let (Some(c), Some(m)) = (cutoff, mtime) {
+                if m < c {
+                    continue;
+                }
+            }
+            let len = meta.len();
+            let needs_parse = match cache.get(&path) {
+                Some((clen, cmtime, _)) => *clen != len || *cmtime != mtime,
+                None => true,
+            };
+            if needs_parse {
+                let mut by_day: HashMap<i64, (u64, u64)> = HashMap::new();
+                if let Ok(f) = File::open(&path) {
+                    for line in BufReader::new(f).lines().map_while(Result::ok) {
+                        if let Some((ts, total, direct)) = parse_transcript_line(&line) {
+                            let d = (ts as i64 + offset).div_euclid(86_400);
+                            let e = by_day.entry(d).or_default();
+                            e.0 = e.0.saturating_add(total);
+                            e.1 = e.1.saturating_add(direct);
+                        }
+                    }
+                }
+                let rows: Vec<_> = by_day.into_iter().map(|(d, (t, dir))| (d, t, dir)).collect();
+                cache.insert(path.clone(), (len, mtime, rows));
+            }
+            if let Some((_, _, rows)) = cache.get(&path) {
+                for &(d, total, direct) in rows {
+                    if (start_day..=today).contains(&d) {
+                        let slot = &mut stats.days[(d - start_day) as usize];
+                        slot.total = slot.total.saturating_add(total);
+                        slot.direct = slot.direct.saturating_add(direct);
+                    }
+                }
+            }
+        }
+    }
+    stats
 }
 
 #[cfg(test)]
@@ -350,5 +514,15 @@ mod tests {
         assert_eq!(s.hist[0][0].len(), crate::metrics::HISTORY_LEN);
         assert_eq!(s.hist[1][1].len(), crate::metrics::HISTORY_LEN);
         assert_eq!(s.updated_at, Some(t + 69));
+    }
+
+    #[test]
+    fn parses_transcript_line_and_civil_dates() {
+        let line = r#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-18T14:25:05Z","model":"claude-opus-5-5-high","input_tokens":1260,"cache_read_tokens":25916,"output_tokens":276,"thinking":"中文測試"}"#;
+        let (ts, total, direct) = parse_transcript_line(line).unwrap();
+        assert_eq!(direct, 1536);
+        assert_eq!(total, 27_452);
+        assert_eq!(civil_from_days((ts as i64 + 8 * 3600).div_euclid(86_400)), (12, 18));
+        assert!(parse_transcript_line(r#"{"type":"USER_INPUT","content":"\"input_tokens\":999"}"#).is_none());
     }
 }
