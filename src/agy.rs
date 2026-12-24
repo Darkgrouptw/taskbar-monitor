@@ -42,9 +42,11 @@ pub struct Quota {
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct DayTokens {
-    pub month: u8,
-    pub day: u8,
+pub struct TokenBucket {
+    pub start_m: u8,
+    pub start_d: u8,
+    pub end_m: u8,
+    pub end_d: u8,
     /// input + cache_read + output
     pub total: u64,
     /// input + output (excluding cache_read)
@@ -53,21 +55,27 @@ pub struct DayTokens {
 
 #[derive(Clone, Copy, Default)]
 pub struct TokenStats {
-    /// Oldest (today - 6) .. newest (today), bucketed in local time.
-    pub days: [DayTokens; 7],
+    /// Last 7 local days: oldest (today - 6) .. newest (today).
+    pub days: [TokenBucket; 7],
+    /// Last 4 local calendar weeks (Monday..Sunday): oldest .. current week.
+    pub weeks: [TokenBucket; 4],
 }
 
 impl TokenStats {
-    pub fn today(&self) -> DayTokens {
+    pub fn today(&self) -> TokenBucket {
         self.days[6]
     }
 
-    pub fn week_total(&self) -> u64 {
-        self.days.iter().map(|d| d.total).sum()
+    pub fn this_week(&self) -> TokenBucket {
+        self.weeks[3]
     }
 
-    pub fn week_direct(&self) -> u64 {
-        self.days.iter().map(|d| d.direct).sum()
+    pub fn sum_total(buckets: &[TokenBucket]) -> u64 {
+        buckets.iter().map(|b| b.total).sum()
+    }
+
+    pub fn sum_direct(buckets: &[TokenBucket]) -> u64 {
+        buckets.iter().map(|b| b.direct).sum()
     }
 }
 
@@ -82,13 +90,12 @@ pub struct State {
 
 impl State {
     const fn new() -> Self {
+        const EMPTY: TokenBucket = TokenBucket { start_m: 0, start_d: 0, end_m: 0, end_d: 0, total: 0, direct: 0 };
         Self {
             quota: None,
             updated_at: None,
             hist: [[Ring::new(), Ring::new()], [Ring::new(), Ring::new()]],
-            tokens: TokenStats {
-                days: [DayTokens { month: 0, day: 0, total: 0, direct: 0 }; 7],
-            },
+            tokens: TokenStats { days: [EMPTY; 7], weeks: [EMPTY; 4] },
         }
     }
 }
@@ -401,23 +408,32 @@ fn parse_transcript_line(line: &str) -> Option<(u64, u64, u64)> {
     (total > 0).then_some((ts, total, direct))
 }
 
-/// Scan local Antigravity `transcript.jsonl` logs for the last 7 local days, caching unchanged files
-/// by `(len, mtime)` so subsequent polls only re-read active conversations.
+/// Scan local Antigravity `transcript.jsonl` logs for the last 7 local days and 4 calendar weeks
+/// (Mon..Sun), caching unchanged files by `(len, mtime)` so subsequent polls only re-read active chats.
 fn scan_tokens(now_utc: u64) -> TokenStats {
     let offset = local_offset_secs();
     let today = (now_utc as i64 + offset).div_euclid(86_400);
     let start_day = today - 6;
+    // 1970-01-01 (day 0) was Thursday (Mon=0..Sun=6 -> 3)
+    let cur_monday = today - (today + 3).rem_euclid(7);
+    let first_monday = cur_monday - 21;
+
     let mut stats = TokenStats::default();
     for i in 0..7 {
-        let (month, day) = civil_from_days(start_day + i as i64);
-        stats.days[i].month = month;
-        stats.days[i].day = day;
+        let (m, d) = civil_from_days(start_day + i as i64);
+        stats.days[i] = TokenBucket { start_m: m, start_d: d, end_m: m, end_d: d, total: 0, direct: 0 };
+    }
+    for w in 0..4 {
+        let ws = first_monday + w as i64 * 7;
+        let (sm, sd) = civil_from_days(ws);
+        let (em, ed) = civil_from_days(ws + 6);
+        stats.weeks[w] = TokenBucket { start_m: sm, start_d: sd, end_m: em, end_d: ed, total: 0, direct: 0 };
     }
 
     let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
         return stats;
     };
-    let cutoff = SystemTime::now().checked_sub(Duration::from_secs(8 * 86_400));
+    let cutoff = SystemTime::now().checked_sub(Duration::from_secs(35 * 86_400));
     let mut cache_guard = match TRANSCRIPT_CACHE.lock() {
         Ok(g) => g,
         Err(_) => return stats,
@@ -459,6 +475,11 @@ fn scan_tokens(now_utc: u64) -> TokenStats {
                 for &(d, total, direct) in rows {
                     if (start_day..=today).contains(&d) {
                         let slot = &mut stats.days[(d - start_day) as usize];
+                        slot.total = slot.total.saturating_add(total);
+                        slot.direct = slot.direct.saturating_add(direct);
+                    }
+                    if (first_monday..cur_monday + 7).contains(&d) {
+                        let slot = &mut stats.weeks[((d - first_monday) / 7) as usize];
                         slot.total = slot.total.saturating_add(total);
                         slot.direct = slot.direct.saturating_add(direct);
                     }

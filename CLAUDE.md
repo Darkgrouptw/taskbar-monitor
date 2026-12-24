@@ -43,7 +43,7 @@ that started it.
 
 Settings live in `HKCU\Software\TaskbarMonitor`: `Metrics` (bitmask, bit i = `LABELS[i]`, bit 4 =
 Antigravity quota, default `0b11011`), `Rows` (1 or 2, default 2), `AgyInterval` (minutes: 1/3/5/15,
-default 5), `Position` (0 right, 1 left), `Monitor` (device name like `\\.\DISPLAY2`, absent = primary),
+default 5), `Position` (0 right, 1 left), `Monitor` (monitor device interface ID like `\\?\DISPLAY#...#UID4355#{...}`, with fallback matching legacy `\\.\DISPLAY2`; absent = primary),
 `Language` ("en"/"vi"/"zh-TW", absent = follow Windows).
 
 ## Rules

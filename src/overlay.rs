@@ -130,7 +130,7 @@ fn read_dword(key: PCWSTR, name: PCWSTR) -> Option<u32> {
 }
 
 pub(crate) fn read_string(name: PCWSTR) -> String {
-    let mut buf = [0u16; 64];
+    let mut buf = [0u16; 256];
     let mut size = (buf.len() * 2) as u32;
     let r = unsafe {
         RegGetValueW(
@@ -211,10 +211,36 @@ pub(crate) fn agy_shown() -> bool {
 
 struct Taskbar {
     hwnd: HWND,
-    /// Monitor device name, e.g. \\.\DISPLAY2
+    /// Monitor device name, e.g. \\.\DISPLAY2 (can swap across reboots).
     device: String,
+    /// Stable monitor device interface path (\\?\DISPLAY#...#UIDxxxx#{...}), or `device` if unavailable.
+    id: String,
     monitor: RECT,
     primary: bool,
+}
+
+/// Stable per-monitor/port device interface path so a chosen display survives Windows swapping
+/// \\.\DISPLAY1 / \\.\DISPLAY2 across reboots.
+unsafe fn monitor_id(device_w: &[u16], fallback: &str) -> String {
+    let mut first = String::new();
+    for i in 0..8 {
+        let mut dd = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        if !EnumDisplayDevicesW(PCWSTR(device_w.as_ptr()), i, &mut dd, EDD_GET_DEVICE_INTERFACE_NAME).as_bool() {
+            break;
+        }
+        let len = dd.DeviceID.iter().position(|&c| c == 0).unwrap_or(dd.DeviceID.len());
+        if len == 0 {
+            continue;
+        }
+        let id = String::from_utf16_lossy(&dd.DeviceID[..len]);
+        if (dd.StateFlags & DISPLAY_DEVICE_ACTIVE).0 != 0 {
+            return id;
+        }
+        if first.is_empty() {
+            first = id;
+        }
+    }
+    if first.is_empty() { fallback.to_string() } else { first }
 }
 
 /// Every taskbar: the primary one first, then one per other display (those only exist while
@@ -228,7 +254,8 @@ unsafe fn taskbars() -> Vec<Taskbar> {
         if GetMonitorInfoW(mon, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
             let len = mi.szDevice.iter().position(|&c| c == 0).unwrap_or(mi.szDevice.len());
             let device = String::from_utf16_lossy(&mi.szDevice[..len]);
-            out.push(Taskbar { hwnd, device, monitor: mi.monitorInfo.rcMonitor, primary });
+            let id = monitor_id(&mi.szDevice, &device);
+            out.push(Taskbar { hwnd, device, id, monitor: mi.monitorInfo.rcMonitor, primary });
         }
     };
     if let Ok(h) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
@@ -247,7 +274,7 @@ unsafe fn taskbars() -> Vec<Taskbar> {
 unsafe fn tray() -> Option<HWND> {
     let want = DISPLAY.with_borrow(|d| d.clone());
     if !want.is_empty() {
-        if let Some(t) = taskbars().into_iter().find(|t| t.device == want) {
+        if let Some(t) = taskbars().into_iter().find(|t| t.id == want || t.device == want) {
             return Some(t.hwnd);
         }
     }
@@ -921,9 +948,9 @@ unsafe fn context_menu(hwnd: HWND) {
         }
         id if (ID_DISPLAY..ID_DISPLAY + bars.len()).contains(&id) => {
             let t = &bars[id - ID_DISPLAY];
-            let device = if t.primary { String::new() } else { t.device.clone() };
-            write_string(DISPLAY_VALUE, &device);
-            DISPLAY.set(device);
+            let id = if t.primary { String::new() } else { t.id.clone() };
+            write_string(DISPLAY_VALUE, &id);
+            DISPLAY.set(id);
             // Recreated (WM_DESTROY posts WM_APP_RECREATE) so it is owned by, and lifted with, the new taskbar
             let _ = DestroyWindow(hwnd);
         }

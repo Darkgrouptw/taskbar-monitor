@@ -38,6 +38,8 @@ thread_local! {
     static HIDDEN_AT: Cell<u64> = const { Cell::new(0) };
     static ACTIVE_AI_TAB: Cell<usize> = const { Cell::new(0) };
     static AI_TAB_RECTS: RefCell<Vec<RECT>> = const { RefCell::new(Vec::new()) };
+    static TOKEN_WEEKLY: Cell<bool> = const { Cell::new(false) };
+    static TOKEN_TOGGLE_RECTS: RefCell<Vec<RECT>> = const { RefCell::new(Vec::new()) };
 }
 
 pub unsafe fn create(hinst: HINSTANCE) -> Result<HWND> {
@@ -213,6 +215,7 @@ fn draw(c: &Canvas, s: f32, m: &Monitor) -> i32 {
     // Third column: AI tabs (when enabled)
     let mut agy_h = 0;
     let mut tab_rects = Vec::new();
+    let mut toggle_rects = Vec::new();
     if has_agy() {
         d.x = pad + 2 * (col_w + px(GUTTER, s));
         d.y = pad;
@@ -265,25 +268,41 @@ fn draw(c: &Canvas, s: f32, m: &Monitor) -> i32 {
             };
             d.line(msg, "");
         }
-        if agy.tokens.days[6].month > 0 {
+        if agy.tokens.days[6].start_m > 0 {
             d.divider();
-            d.header(
-                tr!("Tokens (7d)", "Token (7 ngày)", "Token 用量（7 天）"),
-                &fmt_tokens(agy.tokens.week_total(), false),
+            let weekly = TOKEN_WEEKLY.get();
+            let buckets: &[crate::agy::TokenBucket] = if weekly { &agy.tokens.weeks } else { &agy.tokens.days };
+            let total = crate::agy::TokenStats::sum_total(buckets);
+            let direct = crate::agy::TokenStats::sum_direct(buckets);
+            let mode_labels = [tr!("Day", "Ngày", "日"), tr!("Week", "Tuần", "週")];
+            toggle_rects = d.token_header(
+                tr!("Tokens", "Token", "Token"),
+                &mode_labels,
+                weekly as usize,
+                &fmt_tokens(total, false),
                 C_CPU,
             );
-            d.line(tr!("Today", "Hôm nay", "今日"), &fmt_tokens(agy.tokens.today().total, false));
-            d.line(
-                tr!("Direct (in + out, 7d)", "Trực tiếp (7 ngày)", "新增輸入／輸出（7 天）"),
-                &fmt_tokens(agy.tokens.week_direct(), false),
-            );
-            d.token_bars(&agy.tokens.days);
+            if weekly {
+                d.line(tr!("This week", "Tuần này", "本週"), &fmt_tokens(agy.tokens.this_week().total, false));
+                d.line(
+                    tr!("Direct (in + out, 4w)", "Trực tiếp (4 tuần)", "新增輸入／輸出（4 週）"),
+                    &fmt_tokens(direct, false),
+                );
+            } else {
+                d.line(tr!("Today", "Hôm nay", "今日"), &fmt_tokens(agy.tokens.today().total, false));
+                d.line(
+                    tr!("Direct (in + out, 7d)", "Trực tiếp (7 ngày)", "新增輸入／輸出（7 天）"),
+                    &fmt_tokens(direct, false),
+                );
+            }
+            d.token_bars(buckets);
         }
         agy_h = d.y;
     }
 
     if c.h > 1 {
         AI_TAB_RECTS.set(tab_rects);
+        TOKEN_TOGGLE_RECTS.set(toggle_rects);
     }
     let h = left_h.max(right_h).max(agy_h) + pad;
     // Column dividers
@@ -415,8 +434,43 @@ impl<'a> Doc<'a> {
         self.y += rows as i32 * (bh + gap) + self.p(2.0);
     }
 
-    /// 7-day vertical token bar chart (oldest left, today right). Bright base = direct in+out, muted top = cache read.
-    fn token_bars(&mut self, days: &[crate::agy::DayTokens; 7]) {
+    /// Header with a compact clickable 2-option toggle (`Day` / `Week`) beside the title.
+    fn token_header(&mut self, title: &str, opts: &[&str; 2], active: usize, value: &str, color: COLORREF) -> Vec<RECT> {
+        self.c.font(&self.title);
+        self.c.text(self.x, self.y + self.p(5.0), title, TEXT);
+        let title_w = self.c.measure(title).0;
+
+        let small = Font::new(self.p(11.0).max(9), 600);
+        self.c.font(&small);
+        let (_, th) = self.c.measure("Ag");
+        let pad_x = self.p(7.0);
+        let btn_h = self.p(20.0);
+        let by = self.y + self.p(4.0);
+        let mut bx = self.x + title_w + self.p(8.0);
+        let mut rects = Vec::with_capacity(2);
+        for (i, &opt) in opts.iter().enumerate() {
+            let bw = self.c.measure(opt).0 + 2 * pad_x;
+            self.c.fill(bx, by, bw, btn_h, if i == active { TRACK } else { PANEL });
+            if i == active {
+                self.c.fill(bx, by + btn_h - self.p(2.0).max(2), bw, self.p(2.0).max(2), color);
+            }
+            self.c.text(bx + pad_x, by + (btn_h - th) / 2, opt, if i == active { TEXT } else { DIM });
+            rects.push(RECT { left: bx, top: by, right: bx + bw, bottom: by + btn_h });
+            bx += bw + self.p(2.0).max(1);
+        }
+
+        self.c.font(&self.big);
+        self.c.text_right(self.x + self.w, self.y, value, color);
+        self.y += self.p(30.0);
+        rects
+    }
+
+    /// Vertical token bar chart (oldest left, latest right). Bright base = direct in+out, muted top = cache read.
+    fn token_bars(&mut self, buckets: &[crate::agy::TokenBucket]) {
+        let n = buckets.len() as i32;
+        if n == 0 {
+            return;
+        }
         let box_y = self.y + self.p(4.0);
         let box_h = self.p(58.0);
         self.c.fill(self.x, box_y, self.w, box_h, PANEL);
@@ -429,39 +483,46 @@ impl<'a> Doc<'a> {
         let pad_top = lh + self.p(4.0);
         let pad_bot = self.p(4.0);
         let max_bh = (box_h - pad_top - pad_bot).max(self.p(10.0));
-        let gap = self.p(6.0).max(2);
-        let bw = (self.w - 2 * pad_x - 6 * gap) / 7;
-        let x0 = self.x + (self.w - (7 * bw + 6 * gap)) / 2;
+        let gap = self.p(if n <= 4 { 10.0 } else { 6.0 }).max(2);
+        let bw = (self.w - 2 * pad_x - (n - 1) * gap) / n;
+        let x0 = self.x + (self.w - (n * bw + (n - 1) * gap)) / 2;
         let base_y = box_y + box_h - pad_bot;
-        let max_v = days.iter().map(|d| d.total).max().unwrap_or(0).max(1);
+        let max_v = buckets.iter().map(|b| b.total).max().unwrap_or(0).max(1);
         let cache_col = blend(C_CPU, PANEL, 0.50);
+        let last_idx = buckets.len() - 1;
 
-        for (i, d) in days.iter().enumerate() {
+        for (i, b) in buckets.iter().enumerate() {
             let bx = x0 + i as i32 * (bw + gap);
-            let lbl_col = if i == 6 { TEXT } else { DIM };
-            if d.total > 0 {
-                let bh = ((max_bh as f64 * d.total as f64 / max_v as f64).round() as i32)
+            let lbl_col = if i == last_idx { TEXT } else { DIM };
+            if b.total > 0 {
+                let bh = ((max_bh as f64 * b.total as f64 / max_v as f64).round() as i32)
                     .max(self.p(2.0).max(2))
                     .min(max_bh);
                 self.c.fill(bx, base_y - bh, bw, bh, cache_col);
-                let dh = if d.direct > 0 {
-                    ((bh as f64 * d.direct as f64 / d.total as f64).round() as i32)
+                let dh = if b.direct > 0 {
+                    ((bh as f64 * b.direct as f64 / b.total as f64).round() as i32)
                         .max(self.p(1.5).max(1))
                         .min(bh)
                 } else {
                     0
                 };
                 self.c.fill(bx, base_y - dh, bw, dh, C_CPU);
-                let val = fmt_tokens(d.total, true);
+                let val = fmt_tokens(b.total, true);
                 let (vw, _) = self.c.measure(&val);
                 let vy = (base_y - bh - lh - self.p(1.0)).max(box_y + self.p(1.0));
                 self.c.text(bx + (bw - vw) / 2, vy, &val, lbl_col);
             } else {
                 self.c.fill(bx, base_y - 1, bw, 1, TRACK);
             }
-            let day_lbl = format!("{}/{}", d.month, d.day);
-            let (dw, _) = self.c.measure(&day_lbl);
-            self.c.text(bx + (bw - dw) / 2, box_y + box_h + self.p(3.0), &day_lbl, lbl_col);
+            let lbl = if b.start_m == b.end_m && b.start_d == b.end_d {
+                format!("{}/{}", b.start_m, b.start_d)
+            } else if b.start_m == b.end_m {
+                format!("{}/{}-{}", b.start_m, b.start_d, b.end_d)
+            } else {
+                format!("{}/{}-{}/{}", b.start_m, b.start_d, b.end_m, b.end_d)
+            };
+            let (dw, _) = self.c.measure(&lbl);
+            self.c.text(bx + (bw - dw) / 2, box_y + box_h + self.p(3.0), &lbl, lbl_col);
         }
         // Deselect `small` before it drops (DeleteObject fails on a selected font)
         self.c.font(&self.body);
@@ -544,12 +605,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ERASEBKGND => return LRESULT(1),
         WM_LBUTTONUP => {
             let (x, y) = ((lp.0 as i16) as i32, ((lp.0 >> 16) as i16) as i32);
-            let hit = AI_TAB_RECTS.with_borrow(|rs| {
-                rs.iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
-            });
-            if let Some(i) = hit {
+            let hit_in = |rs: &[RECT]| rs.iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+            if let Some(i) = AI_TAB_RECTS.with_borrow(|rs| hit_in(rs)) {
                 if ACTIVE_AI_TAB.replace(i) != i {
                     place(hwnd);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            } else if let Some(i) = TOKEN_TOGGLE_RECTS.with_borrow(|rs| hit_in(rs)) {
+                let want = i == 1;
+                if TOKEN_WEEKLY.replace(want) != want {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
